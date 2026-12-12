@@ -1,0 +1,11 @@
+node_modules/
+runs/*
+!runs/.keep
+data/*.db
+data/*-journal
+.DS_Store
+outputs/
+__pycache__/
+*.egg-info/
+.env
+.backup-*/

@@ -1,0 +1,22 @@
+{
+  "name": "annolux-arena",
+  "version": "0.1.0",
+  "private": true,
+  "description": "中文生活类网站仿真 RL 环境（示例版）：可重置、确定性判分、可复现评测",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "seed": "node --no-warnings sites/shop/seed.ts",
+    "dev": "node --no-warnings sites/shop/server.ts",
+    "selfcheck": "node --no-warnings harness/selfcheck.ts",
+    "manifest": "node --no-warnings harness/manifest.ts",
+    "eval": "node --no-warnings harness/run_agent.ts",
+    "selfcheck:browser": "node --no-warnings harness/browser_selfcheck.ts",
+    "serve": "node --no-warnings harness/serve_env.ts"
+  },
+  "dependencies": {
+    "playwright-core": "1.65.2"
+  }
+}
