@@ -1,6 +1,6 @@
 # Annolux Arena (sample edition)
 
-Annolux Arena is a simulated Chinese e-commerce site, 光年集市, built for training and evaluating web agents with RL. This repository is a **sample edition**: one site and eight example task templates, so you can see how the environment works and try it with your own agent.
+Annolux Arena is a simulated Chinese e-commerce site, 光年集市, built for training and evaluating web agents with RL. This repository is a **sample edition**: one site and eight example task templates, so you can see how the environment works and try it with your own agent. The full version (150+ tasks, several sites) is available as a trial on request: eason@annolux.com.
 
 - **Every episode is reproducible.** A `(task, seed)` pair fully determines the starting state: catalog, prices, stock, coupons, cart and order history. The clock is frozen and all randomness is seeded.
 - **The reward is verifiable.** Grading reads the final SQLite state and diffs it against the initial state. A task passes only if the required changes happened and nothing else changed. No LLM judge is involved.
@@ -73,7 +73,7 @@ i18n/          English and Arabic dictionaries
 
 ## Full version
 
-The full benchmark (more sites, a much larger template library, hard variants and evaluation results) is not part of this repository.
+The full version (150+ task templates across several sites) is available as a trial on request. Contact eason@annolux.com.
 
 ## License
 
