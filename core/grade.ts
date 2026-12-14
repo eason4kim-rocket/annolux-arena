@@ -97,6 +97,9 @@ export function hasHedging(s: string | undefined, opts: { counts?: boolean; abou
   if (/\beither\b.+\bor\b/i.test(t) || /(?:[$¥￥]|USD|SAR|RMB|CNY)?\s*\d+(?:\.\d+)?\s*(?:dollars?|USD|SAR)?\s+\bor\b\s+(?:[$¥￥]|USD|SAR|RMB|CNY)?\s*\d+/i.test(t)) {
     return true;
   }
+  if (/(?:^|[\s،,؛;:.(«"])إما\s+.+\s+أو\s+|(?<!\d)\d+(?:\.\d+)?\s*(?:ر\.س|ريال(?:ات|ًا|ا)?|SAR)?\s+أو\s+(?:(?:ر\.س|ريال(?:ات|ًا|ا)?|SAR)\s*)?\d+|(?<!\d)\d+(?:\.\d+)?\s*(?:ر\.س|ريال(?:ات|ًا|ا)?|SAR)\s*\/\s*\d+(?:\.\d+)?\s*(?:ر\.س|ريال(?:ات|ًا|ا)?|SAR)/i.test(t)) {
+    return true;
+  }
   return false;
 }
 // 从回答里取金额：去掉千分位逗号；优先取带 ¥ 前缀或“元”后缀的数字，否则取最后一个数字；统一成两位小数
