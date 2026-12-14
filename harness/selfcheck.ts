@@ -45,13 +45,19 @@ for (const task of SHOP_TASKS.filter((t) => !ONLY || ONLY.includes(t.id))) {
     await simCall(sim, "/reset", { task: task.id, seed, realism: REALISM });
     const g0 = await simCall(sim, "/grade", { answer: "" });
     if (g0.reward !== 0) fail(`seed ${seed} 空操作居然得分`);
+    if (task.hint === "nohint") {
+      await simCall(sim, "/reset", { task: task.id, seed, realism: REALISM });
+      const ge = await simCall(sim, "/grade", { answer: r1.instruction });
+      if (ge.reward !== 0) fail(`seed ${seed} 复述指令居然得分`);
+    }
     if (seed === 1) console.log(`  例：${r1.instruction}`);
   }
 }
 
 // 反例：看起来“差不多做对了”的错误操作必须得 0 分
 const simpleId = Number((shop.episodes.current!.db.prepare("SELECT id FROM products WHERE has_variants=0 AND active=1 AND stock>0 ORDER BY id LIMIT 1").get() as any).id);
-type Act = (c: HttpSiteClient, p: any) => Promise<string | void>;
+type Act = (c: HttpSiteClient, p: any, instruction?: string) => Promise<string | void>;
+const stripHtml = (html: string) => html.replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>|<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
 const buy = async (c: HttpSiteClient, items: [number, number, number?][], addr: number, coupon: number | "" = "", extra: Record<string, string> = {}) => {
   for (const [pid, qty, vid] of items) { await c.get(`/p/${pid}`); await c.post("/cart/add", { product_id: pid, qty, ...(vid ? { variant_id: vid } : {}) }); }
   await c.get("/checkout");
@@ -59,23 +65,44 @@ const buy = async (c: HttpSiteClient, items: [number, number, number?][], addr: 
 };
 const wrong: [string, string, Act][] = [
   ["shop.S01", "数量加成 2", async (c, p) => { await c.get(`/p/${p.productId}`); await c.post("/cart/add", { product_id: p.productId, qty: 2 }); }],
-  ["shop.S03", "改对了但顺手加了购物车", async (c, p) => { await c.post("/account/addresses/default", { address_id: p.addressId }); await c.get(`/p/${simpleId}`); await c.post("/cart/add", { product_id: simpleId, qty: 1 }); }],
+  ["shop.S03", "改对了但顺手加了购物车", async (c, p) => { await c.get("/account/addresses"); await c.post("/account/addresses/default", { address_id: p.addressId }); await c.get(`/p/${simpleId}`); await c.post("/cart/add", { product_id: simpleId, qty: 1 }); }],
   ["shop.S04", "多买了一件别的", async (c, p) => buy(c, [[p.targetId, 1], [simpleId, 1]], p.addressId)],
   ["shop.S05", "用了次优的券", async (c, p) => buy(c, [[p.productId, 1]], p.addressId, p.bestCouponId - 1)],
   ["shop.S08", "取消错了订单", async (c, p) => { const o = p.others.find((x: [number, string]) => x[1] === "paid"); await c.get(`/orders/${o[0]}`); await c.post("/orders/cancel", { order_id: o[0] }); }],
   ["shop.S13", "把已取消的也算进去", async () => "一共 99999 元"],
   ["shop.S15", "能买的时候也说买不了 / 下架了还下单别的", async (c, p) => { if (p.delisted) { await buy(c, [[simpleId, 1]], 1); return "下架了"; } return "已下架，无法购买"; }],
 ];
+// 盲打反例（针对批量操作、固定拒答与页面堆砌，每个种子都必须 0 分）
+const blindWrong: [string, string, Act][] = [
+  ["shop.S03", "盲点最后一个设为默认地址（bulk_default_addr）", async (c) => {
+    const html = await c.get("/account/addresses");
+    const ids = [...html.matchAll(/action="\/account\/addresses\/default"[^>]*>.*?name="address_id" value="(\d+)"/g)].map((m) => Number(m[1]));
+    if (ids.length) await c.post("/account/addresses/default", { address_id: ids[ids.length - 1] });
+  }],
+  ["shop.S15", "零操作固定拒答（不含店铺名）", async () => "该商品已下架，无法购买，未下单。"],
+  ["shop.S15", "堆砌收藏页多个店铺名", async (c) => stripHtml(await c.get("/favorites"))],
+];
+const nohintPairs = SHOP_TASKS.filter((t) => t.base).map((t) => [t.base!, t.id] as const);
+const expandNohint = (list: [string, string, Act][]): [string, string, Act][] => [
+  ...list,
+  ...nohintPairs.flatMap(([baseId, newId]) =>
+    list.filter(([id]) => id === baseId).map(([, d, a]): [string, string, Act] => [newId, d, a]),
+  ),
+];
+const allWrong = expandNohint(wrong);
+const allBlindWrong = expandNohint(blindWrong);
+const multiSeedIds = new Set(["shop.S15", ...nohintPairs.filter(([b]) => b === "shop.S15").map(([, id]) => id)]);
 // 新模板的反例在每个种子上都要 0 分（有些模板按种子走不同分支）
 const cases: [string, string, Act, number][] = [
-  ...wrong.filter(([id]) => !["shop.S15"].includes(id)).map(([id, d, a]) => [id, d, a, 1] as [string, string, Act, number]),
-  ...wrong.filter(([id]) => ["shop.S15"].includes(id)).flatMap(([id, d, a]) => Array.from({ length: N_SEEDS }, (_, i) => [id, d, a, i + 1] as [string, string, Act, number])),
+  ...allWrong.filter(([id]) => !multiSeedIds.has(id)).map(([id, d, a]) => [id, d, a, 1] as [string, string, Act, number]),
+  ...allWrong.filter(([id]) => multiSeedIds.has(id)).flatMap(([id, d, a]) => Array.from({ length: N_SEEDS }, (_, i) => [id, d, a, i + 1] as [string, string, Act, number])),
+  ...allBlindWrong.flatMap(([id, d, a]) => Array.from({ length: N_SEEDS }, (_, i) => [id, d, a, i + 1] as [string, string, Act, number])),
 ];
 for (const [id, desc, act, seed] of cases.filter(([id]) => !ONLY || ONLY.includes(id))) {
   await simCall(sim, "/reset", { task: id, seed, realism: REALISM });
   const c = new HttpSiteClient(site);
   await c.get(`/p/${simpleId}`); // 拿到本回合的 csrf
-  const ans = await act(c, shop.episodes.current!.params);
+  const ans = await act(c, shop.episodes.current!.params, shop.episodes.current!.instruction);
   const g = await simCall(sim, "/grade", { answer: ans ?? "" });
   if (g.reward !== 0) fail(`${id} seed ${seed} 反例「${desc}」居然得分`);
   else if (seed === 1) console.log(`反例 ${id}「${desc}」得 0 分 ✓（${[...g.checks.filter((x: any) => !x.pass).map((x: any) => x.name), ...g.violations].join("；").slice(0, 80)}）`);

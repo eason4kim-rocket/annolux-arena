@@ -45,12 +45,20 @@ node --no-warnings harness/run_agent.ts --base http://localhost:11434/v1 --model
 ### 截图模式（computer-use / 视觉模型）
 
 ```bash
+export ANNOLUX_CONTROL_TOKEN="$(openssl rand -hex 32)"
+export ANNOLUX_SEED_SALT="$(openssl rand -hex 32)"
 docker build -t annolux-arena-sample .
-docker run --rm -p 8090:8090 annolux-arena-sample
-curl -s -XPOST localhost:8090/reset -d '{"task":"shop.S04","seed":1000,"viewport":"mobile"}'
+docker run --rm -p 127.0.0.1:8090:8090 -e ENV_HOST=0.0.0.0 -e ANNOLUX_CONTROL_TOKEN -e ANNOLUX_SEED_SALT annolux-arena-sample
+curl -s -XPOST -H "Authorization: Bearer $ANNOLUX_CONTROL_TOKEN" localhost:8090/reset -d '{"task":"shop.S04","seed":1000,"viewport":"mobile"}'
 curl -s -XPOST localhost:8090/step  -d '{"action":{"action":"tap","coordinate":[195,420]}}'
-curl -s -XPOST localhost:8090/grade -d '{}'
+curl -s -XPOST -H "Authorization: Bearer $ANNOLUX_CONTROL_TOKEN" localhost:8090/grade -d '{}'
 ```
+
+`serve_env` 默认仅监听 `127.0.0.1`，监听非回环地址时若未显式设置 `ANNOLUX_CONTROL_TOKEN` 会拒绝启动。控制接口（`/reset`、`/grade`、`/state`、`/tasks`）要求携带 `Authorization: Bearer <token>`（在回环地址未设置该环境变量时，启动会自动生成随机令牌并仅输出到 `stderr`）。每个回合只能调用一次 `/grade`，此后 `/step` 和 `/act` 会返回 `409`，直到下一次 `/reset`。
+
+Docker 镜像默认以非 root 用户 `node` 运行，`/app`（代码、模板库和依赖）与 `/ms-playwright` 设为只读（`a-w`），运行时仅 `/app/runs` 和 `/home/node/.cache` 可写。
+
+**评测种子加盐（`ANNOLUX_SEED_SALT`）：** 当 `ANNOLUX_SEED_SALT` 设为非空密钥时，回合随机数改由 `HMAC-SHA256(salt, "${taskId}:${seed}")` 派生，每回合 CSRF 令牌、真实感开关随机数以及公式派生值（如快递公司和运单号）也会一并加盐。这样既可防止基于公开代码从 `(taskId, seed)` 推算回合参数或答案，又能在固定 `(salt, taskId, seed)` 下保持完全确定与可复现。未设置或为空白时，行为与无盐默认模式逐字节一致。
 
 `npm run selfcheck:browser` 检查每个任务都能只靠截图完成。可选的真实感开关（登录过期、会员弹窗、慢页面）和 Set-of-Marks 编号框见 README.md。
 

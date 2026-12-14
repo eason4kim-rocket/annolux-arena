@@ -49,12 +49,20 @@ node --no-warnings harness/run_agent.ts --base http://localhost:11434/v1 --model
 Actions use the common computer-use names (`left_click`, `type`, `key`, `scroll`, and `tap`, `swipe`, `back` on the phone viewport). Coordinates are CSS pixels. `answer` ends the episode.
 
 ```bash
+export ANNOLUX_CONTROL_TOKEN="$(openssl rand -hex 32)"
+export ANNOLUX_SEED_SALT="$(openssl rand -hex 32)"
 docker build -t annolux-arena-sample .
-docker run --rm -p 8090:8090 annolux-arena-sample
-curl -s -XPOST localhost:8090/reset -d '{"task":"shop.S04","seed":1000,"viewport":"mobile"}'   # → instruction + base64 PNG
+docker run --rm -p 127.0.0.1:8090:8090 -e ENV_HOST=0.0.0.0 -e ANNOLUX_CONTROL_TOKEN -e ANNOLUX_SEED_SALT annolux-arena-sample
+curl -s -XPOST -H "Authorization: Bearer $ANNOLUX_CONTROL_TOKEN" localhost:8090/reset -d '{"task":"shop.S04","seed":1000,"viewport":"mobile"}'   # → instruction + base64 PNG
 curl -s -XPOST localhost:8090/step  -d '{"action":{"action":"tap","coordinate":[195,420]}}'
-curl -s -XPOST localhost:8090/grade -d '{}'
+curl -s -XPOST -H "Authorization: Bearer $ANNOLUX_CONTROL_TOKEN" localhost:8090/grade -d '{}'
 ```
+
+`serve_env` listens on `127.0.0.1` by default and refuses to start on any non-loopback address unless `ANNOLUX_CONTROL_TOKEN` is explicitly set. Control endpoints (`/reset`, `/grade`, `/state`, `/tasks`) require `Authorization: Bearer <token>` (if unset on loopback, a random token is generated at startup and printed only to `stderr`). Each episode may call `/grade` only once, after which `/step` and `/act` return `409` until the next `/reset`.
+
+The Docker image runs as the non-root `node` user with `/app` (code, templates, and dependencies) and `/ms-playwright` mounted read-only (`a-w`); only `/app/runs` and `/home/node/.cache` are writable by the runtime user.
+
+**Salted evaluation seeds (`ANNOLUX_SEED_SALT`):** when `ANNOLUX_SEED_SALT` is set to a non-empty secret, episode RNGs are derived via `HMAC-SHA256(salt, "${taskId}:${seed}")`, and per-episode CSRF tokens, realism-toggle RNGs, and formula-derived values (such as carriers and tracking numbers) are likewise keyed with the salt. This prevents inferring episode parameters or answers from `(taskId, seed)` using the public codebase while remaining fully deterministic and reproducible for any fixed `(salt, taskId, seed)`. When `ANNOLUX_SEED_SALT` is unset or blank, behavior is byte-for-byte identical to the unsalted default.
 
 `npm run selfcheck:browser` checks that every task is solvable from pixels alone.
 

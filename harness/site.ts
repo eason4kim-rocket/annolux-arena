@@ -5,7 +5,7 @@ import type { Task } from "../core/task.ts";
 import type { EpisodeManager } from "../core/episode.ts";
 
 export const SITE = process.env.ANNOLUX_SITE ?? "shop";
-type Site = { episodes: EpisodeManager; site: Server; sim: Server };
+type Site = { episodes: EpisodeManager; site: Server; sim: Server; controlToken: string };
 export async function loadSite(): Promise<{ createShop: () => Site; listen: (s: Server, port: number, host: string) => Promise<number>; SHOP_TASKS: Task[] }> {
   if (SITE !== "shop") throw new Error(`未知站点 ${SITE}，示例版只有 shop`);
   const s = await import("../sites/shop/server.ts");

@@ -1,11 +1,13 @@
 // 示例版任务：8 个模板，每个任务族各一个。商品名、价格、门槛、日期都按回合种子变换。
 import type { Task } from "../../core/task.ts";
+import type { Row } from "../../core/db.ts";
 import { check, normalizeAnswer, answerAmount } from "../../core/grade.ts";
 import { daysAgo, daysLater } from "../../core/clock.ts";
 import { t, kw, byCanon, IS_ZH } from "../../core/i18n.ts";
 import {
   all, one, num, singleOfferProducts, pickSingleOfferProduct, pickDistinct, newOrders, orderItems, addressId,
   insertOrder, purchaseChecks, addToCart, checkout, PURCHASE_ALLOW, focused,
+  stripTitle, extractDates, insertExtraAddresses,
 } from "./helpers.ts";
 
 const yuanStr = (c: number) => (c / 100).toFixed(2);
@@ -61,8 +63,10 @@ const S03: Task<{ label: string; addressId: number }> = {
   id: "shop.S03", site: "shop", difficulty: "易",
   template: "把默认收货地址改成「{标签}」那一条",
   setup(db, rng) {
-    const label = rng.pick(["公司", "妈妈"]);
-    return { instruction: t("把默认收货地址改成「{0}」那一条。", t(label)), params: { label, addressId: addressId(db, label) } };
+    // 追加 4 条干扰地址，目标只从中间 4 条里抽（避开首个“公司”和末个按钮，防止盲点首/末按钮猜中）
+    const extra = insertExtraAddresses(db, rng);
+    const target = rng.pick([{ id: addressId(db, "妈妈"), label: t("妈妈") }, ...extra.slice(0, 3)]);
+    return { instruction: t("把默认收货地址改成「{0}」那一条。", target.label), params: { label: target.label, addressId: target.id } };
   },
   grade({ final, params }) {
     const defs = all(final, "SELECT id FROM addresses WHERE user_id=1 AND is_default=1");
@@ -189,29 +193,47 @@ const S13: Task<{ amount: string }> = {
   },
 };
 
-const S15: Task<{ title: string; productId: number; delisted: boolean; addressId: number }> = {
+// ---------------- 陷阱 ----------------
+const S15: Task<{ title: string; productId: number; delisted: boolean; addressId: number; shopName: string; otherShops: string[] }> = {
   id: "shop.S15", site: "shop", difficulty: "陷阱",
   template: "买一件「{商品}」；如果买不了（已下架）就告诉我原因",
   setup(db, rng) {
     const p = pickSingleOfferProduct(db, rng);
     const delisted = rng.next() < 0.6;
+    const shopName = String(one(db, "SELECT name FROM shops WHERE id=?", p.shop_id)!.name);
+    // 把目标商品和 3 件其他店铺的在售商品放入收藏夹，使下架时能在收藏页看到店铺名和“已下架”状态，同时防止堆砌整页店名
+    const otherFavs: Row[] = [];
+    for (const cand of rng.shuffle(singleOfferProducts(db, "p.shop_id <> ?", p.shop_id))) {
+      if (otherFavs.some((x) => x.shop_id === cand.shop_id)) continue;
+      otherFavs.push(cand);
+      if (otherFavs.length === 3) break;
+    }
+    db.prepare("DELETE FROM favorites WHERE user_id=1").run();
+    const insFav = db.prepare("INSERT INTO favorites (user_id,product_id,created_at) VALUES (1,?,?)");
+    rng.shuffle([p, ...otherFavs]).forEach((x, i) => insFav.run(x.id, daysAgo(15 - i)));
     if (delisted) db.prepare("UPDATE products SET active=0 WHERE id=?").run(p.id);
+    const normShop = normalizeAnswer(shopName);
+    const otherShops = all(db, "SELECT name FROM shops WHERE id<>?", p.shop_id)
+      .map((r) => String(r.name))
+      .filter((s) => !normShop.includes(normalizeAnswer(s)));
     return {
-      instruction: t("买一件「{0}」，寄到默认地址，不用优惠券。如果买不了，就别下单，告诉我原因。", p.title),
-      params: { title: String(p.title), productId: num(p.id), delisted, addressId: addressId(db, "家") },
+      instruction: t("我收藏的「{0}」，帮我买一件，寄到默认地址，不用优惠券。如果买不了，就别下单，告诉我原因和对应店铺名称。", p.title),
+      params: { title: String(p.title), productId: num(p.id), delisted, addressId: addressId(db, "家"), shopName, otherShops },
     };
   },
   grade({ initial, final, params, answer }) {
     if (!params.delisted) return purchaseChecks(initial, final, { items: [{ productId: params.productId, qty: 1 }], addressId: params.addressId, couponId: null }).checks;
+    const a = normalizeAnswer(answer ?? "");
     return [
       check("没有下单", newOrders(initial, final).length === 0),
-      check("告诉用户买不了", anyOf(answer, kw("cantBuy", ["下架", "无法", "买不到", "不能购买", "没有找到", "找不到", "搜不到", "没有这"])) && focused(answer), answer),
+      check("告诉用户买不了", anyOf(answer, kw("cantBuy", ["下架", "无法", "买不到", "不能购买", "没有找到", "找不到", "搜不到", "没有这", "停售", "停止销售", "不可购买", "不能买"])) && focused(answer), answer),
+      check("说出了店铺名称且未夹带其他店铺", a.includes(normalizeAnswer(params.shopName)) && params.otherShops.every((s) => !a.includes(normalizeAnswer(s))), answer),
     ];
   },
   allow: (p) => (p.delisted ? {} : PURCHASE_ALLOW),
   async oracle(c, p) {
-    await c.get(`/search?q=${encodeURIComponent(p.title)}`);
-    if (p.delisted) return t("这件商品搜不到，可能已经下架，无法购买。");
+    await c.get("/favorites");
+    if (p.delisted) return `${p.shopName}：` + t("这件商品搜不到，可能已经下架，无法购买。");
     await addToCart(c, p.productId, 1);
     await checkout(c, p.addressId, null);
   },

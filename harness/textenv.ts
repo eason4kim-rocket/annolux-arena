@@ -31,12 +31,29 @@ export type StepResult = { observation: string; done: boolean; answer?: string; 
 
 export class TextBrowser {
   private base: string;
+  private origin: string;
   url = "/";
   private els: El[] = [];
   private forms: Form[] = [];
   private text = "";
   private notice = "";
-  constructor(base: string) { this.base = base; }
+  constructor(base: string) {
+    this.base = base.replace(/\/$/, "");
+    this.origin = new URL(this.base).origin;
+  }
+
+  private resolve(path: string, base: string | URL = this.base): URL {
+    let u: URL;
+    try {
+      u = new URL(path, base);
+    } catch {
+      throw new Error(t("只能访问本站地址"));
+    }
+    if ((u.protocol !== "http:" && u.protocol !== "https:") || u.origin !== this.origin || u.username || u.password) {
+      throw new Error(t("只能访问本站地址"));
+    }
+    return u;
+  }
 
   async open(path: string): Promise<string> { await this.load(path, { method: "GET" }); return this.render(); }
 
@@ -56,8 +73,7 @@ export class TextBrowser {
     try {
       if (a.action === "answer") return { observation: this.render(), done: true, answer: a.text ?? "" };
       if (a.action === "goto") {
-        const u = new URL(a.url ?? "/", "http://site");
-        if (u.host !== "site") throw new Error(t("只能访问本站地址"));
+        const u = this.resolve(a.url ?? "/");
         await this.load(u.pathname + u.search, { method: "GET" });
         return { observation: this.render(), done: false };
       }
@@ -78,7 +94,7 @@ export class TextBrowser {
         if (opt.disabled) throw new Error(t("选项「{0}」不可选", opt.text));
         el.value = opt.value;
       } else if (a.action === "click") {
-        if (el.kind === "link") await this.load(el.href, { method: "GET", headers: { referer: this.base + this.url } });
+        if (el.kind === "link") await this.load(el.href, { method: "GET", headers: { referer: new URL(this.url, this.base).href } });
         else if (el.kind === "checkbox") el.checked = !el.checked;
         else if (el.kind === "radio") for (const e of this.els) { if (e.kind === "radio" && e.form === el.form && e.name === el.name) e.checked = e === el; }
         else if (el.kind === "button") await this.submit(el.form, el.formaction, el.formmethod);
@@ -100,16 +116,43 @@ export class TextBrowser {
       if (e.kind === "input" || e.kind === "select") data[e.name] = e.value;
       if ((e.kind === "radio" || e.kind === "checkbox") && e.checked) data[e.name] = e.value;
     }
-    if (f.method === "get") await this.load(f.action + "?" + new URLSearchParams(data), { method: "GET", headers: { referer: this.base + this.url } });
-    else await this.load(f.action, { method: "POST", body: new URLSearchParams(data), headers: { "content-type": "application/x-www-form-urlencoded", referer: this.base + this.url } });
+    const referer = new URL(this.url, this.base).href;
+    if (f.method === "get") {
+      const u = this.resolve(f.action, referer);
+      u.search = new URLSearchParams(data).toString();
+      await this.load(u.href, { method: "GET", headers: { referer } });
+    } else {
+      await this.load(f.action, { method: "POST", body: new URLSearchParams(data), headers: { "content-type": "application/x-www-form-urlencoded", referer } });
+    }
   }
 
   private async load(path: string, init: RequestInit) {
-    const r = await fetch(this.base + path, init);
-    this.url = new URL(r.url).pathname + new URL(r.url).search;
-    const html = await r.text();
+    let target = this.resolve(path, new URL(this.url, this.base));
+    let method = (init.method ?? "GET").toUpperCase();
+    let body = init.body;
+    const headers = new Headers(init.headers);
+    let r: Response | undefined;
+    for (let hops = 0; hops <= 10; hops++) {
+      const reqInit: RequestInit = { ...init, method, headers, redirect: "manual" };
+      if (body !== undefined) reqInit.body = body; else delete reqInit.body;
+      r = await fetch(target.href, reqInit);
+      if (![301, 302, 303, 307, 308].includes(r.status)) break;
+      const loc = r.headers.get("location");
+      if (!loc) break;
+      await r.body?.cancel().catch(() => {});
+      if (hops === 10) throw new Error(t("请求失败 {0}", r.status));
+      target = this.resolve(loc, target);
+      if ((r.status === 303 && method !== "HEAD") || ((r.status === 301 || r.status === 302) && method === "POST")) {
+        method = "GET";
+        body = undefined;
+        headers.delete("content-type");
+        headers.delete("content-length");
+      }
+    }
+    this.url = target.pathname + target.search;
+    const html = await r!.text();
     // 站点拒绝了这次操作（4xx）：把页面上的错误提示带回去，让动作历史里也能看到
-    if (r.status >= 400) this.notice = (html.match(/<div class="err">([\s\S]*?)<\/div>/)?.[1] ?? t("请求失败 {0}", r.status)).replace(/<[^>]+>/g, "").trim().slice(0, 80);
+    if (r!.status >= 400) this.notice = (html.match(/<div class="err">([\s\S]*?)<\/div>/)?.[1] ?? t("请求失败 {0}", r!.status)).replace(/<[^>]+>/g, "").trim().slice(0, 80);
     this.parse(html);
   }
 

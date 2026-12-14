@@ -160,12 +160,23 @@ const SOM_MARK = `(() => {
   return out;
 })()`;
 
-export type BrowserEnvOpts = { site: string; sim: string; viewport?: ViewportName; executablePath?: string; headless?: boolean };
+export function isSameOrigin(url: string, origin: string): boolean {
+  try {
+    const u = new URL(url);
+    return (u.protocol === "http:" || u.protocol === "https:") && u.origin === origin;
+  } catch {
+    return false;
+  }
+}
+
+export type BrowserEnvOpts = { site: string; sim: string; viewport?: ViewportName; executablePath?: string; headless?: boolean; controlToken?: string };
 
 export class BrowserEnv {
   readonly site: string;
   readonly sim: string;
   readonly viewport: ViewportName;
+  private controlToken?: string;
+  private graded = false;
   private browser: Browser;
   private context: BrowserContext | null = null;
   private cdp: CDPSession | null = null;
@@ -179,6 +190,7 @@ export class BrowserEnv {
     this.site = opts.site.replace(/\/$/, "");
     this.sim = opts.sim.replace(/\/$/, "");
     this.viewport = opts.viewport ?? "desktop";
+    this.controlToken = opts.controlToken;
   }
 
   static async launch(opts: BrowserEnvOpts): Promise<BrowserEnv> {
@@ -212,7 +224,7 @@ export class BrowserEnv {
     await this.context.addInitScript(INIT_SCRIPT);
     // agent 只能访问本站，其它地址一律拦掉
     const origin = new URL(this.site).origin;
-    await this.context.route("**/*", (route) => (route.request().url().startsWith(origin) ? route.continue() : route.abort()));
+    await this.context.route("**/*", (route) => (isSameOrigin(route.request().url(), origin) ? route.continue() : route.abort()));
     this.page = await this.context.newPage();
     this.cdp = await this.context.newCDPSession(this.page);
     this.navPending = 0;
@@ -228,7 +240,8 @@ export class BrowserEnv {
 
   async reset(task: string, seed: number, opts: { realism?: string[] | string; som?: boolean } = {}): Promise<Observation & { instruction: string; viewport: { width: number; height: number } }> {
     this.som = !!opts.som;
-    const r = await simCall(this.sim, "/reset", { task, seed, realism: opts.realism ?? [] });
+    const r = await simCall(this.sim, "/reset", { task, seed, realism: opts.realism ?? [] }, this.controlToken);
+    this.graded = false;
     this.instruction = r.instruction;
     this.settleCap = (r.realism ?? []).includes("slow") ? 1200 : 10_000;
     await this.newContext();
@@ -282,6 +295,9 @@ export class BrowserEnv {
   }
 
   async step(a: CuAction): Promise<BrowserStep> {
+    if (this.graded) {
+      return { ...(await this.observe()), done: true, error: "本回合已判分并锁定，请先调用 /reset", url: this.url() };
+    }
     const p = this.page;
     try {
       switch (a.action) {
@@ -377,7 +393,9 @@ export class BrowserEnv {
   }
 
   async grade(answer?: string) {
-    return simCall(this.sim, "/grade", { answer });
+    if (this.graded) throw new Error("本回合已判分并锁定，请先调用 /reset");
+    this.graded = true;
+    return simCall(this.sim, "/grade", { answer }, this.controlToken);
   }
 
   async close() {

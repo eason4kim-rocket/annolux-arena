@@ -2,25 +2,55 @@
 import { collateral, diff, dump, type Allow, type Db } from "./db.ts";
 import { asciiDigits, IS_ZH } from "./i18n.ts";
 
-export type Check = { name: string; pass: boolean; detail?: string };
-export type GradeResult = { reward: 0 | 1; checks: Check[]; violations: string[] };
+// weight 是 rubric 权重，只影响分项分 score，不影响 0/1 的 reward；不写按 1 算
+export type Check = { name: string; pass: boolean; detail?: string; weight?: number };
+// score：命中的终态里按权重算的通过比例（0–1），给稠密奖励和错误分析用；对外成功率只看 reward。
+// matched：有多个可接受终态时，记下对上的是哪一个（没对上就是分最高的那个）
+export type GradeResult = { reward: 0 | 1; checks: Check[]; violations: string[]; score?: number; matched?: string };
 
-export const IGNORE_TABLES = ["events"]; // 请求日志不参与差异比较
+export const IGNORE_TABLES = ["events", "voucher_counters"]; // 请求日志和编号计数器（站点内部状态）不参与差异比较
 
-export function check(name: string, pass: boolean, detail?: unknown): Check {
-  if (detail === undefined) return { name, pass };
+export function check(name: string, pass: boolean, detail?: unknown, weight?: number): Check {
+  if (detail === undefined) return weight === undefined ? { name, pass } : { name, pass, weight };
   let d = typeof detail === "string" ? detail : JSON.stringify(detail);
   // "实际 ≠ 期望" 形式的说明：两边相等时只显示一边，不再显示误导人的 ≠
   const parts = d.split(" ≠ ");
   if (parts.length === 2 && parts[0] === parts[1]) d = parts[0];
-  return { name, pass, detail: d };
+  return weight === undefined ? { name, pass, detail: d } : { name, pass, detail: d, weight };
+}
+
+// rubric 分项分：通过的检查权重之和 / 全部权重之和，保留 4 位小数。没有检查算 0；
+// 权重为 0 的护栏/门控项不计入分母，但任一项不通过时分项分记 0
+export function rubricScore(checks: Check[]): number {
+  const w = (c: Check) => c.weight ?? 1;
+  if (checks.some((c) => w(c) === 0 && !c.pass)) return 0;
+  const total = checks.reduce((a, c) => a + w(c), 0);
+  if (total <= 0) return 0;
+  return Math.round((checks.filter((c) => c.pass).reduce((a, c) => a + w(c), 0) / total) * 10000) / 10000;
 }
 
 export function finalize(initial: Db, final: Db, checks: Check[], allow: Allow): GradeResult {
   const changes = diff(dump(initial, IGNORE_TABLES), dump(final, IGNORE_TABLES));
   const violations = collateral(changes, allow);
   const ok = checks.every((c) => c.pass) && violations.length === 0;
-  return { reward: ok ? 1 : 0, checks, violations };
+  return { reward: ok ? 1 : 0, checks, violations, score: violations.length ? 0 : rubricScore(checks) };
+}
+
+export type Alternative = { name: string; checks: Check[]; allow: Allow };
+
+// 多个可接受终态：按顺序找第一个“检查全过且没有白名单外改动”的终态，找到就 1 分。
+// 都没对上时，报告第一个（主）终态。不挑分最高的：检查项少的终态更容易拿高分，拿它当分项分会被钻空子。
+// 分项分：有白名单外改动的记 0，否则是通过检查的权重占比。
+export function finalizeAny(initial: Db, final: Db, alts: Alternative[]): GradeResult {
+  if (alts.length === 0) throw new Error("至少要有一个可接受终态");
+  const changes = diff(dump(initial, IGNORE_TABLES), dump(final, IGNORE_TABLES));
+  const results = alts.map((a) => {
+    const violations = collateral(changes, a.allow);
+    const ok = a.checks.every((c) => c.pass) && violations.length === 0;
+    return { name: a.name, reward: (ok ? 1 : 0) as 0 | 1, checks: a.checks, violations, score: violations.length ? 0 : rubricScore(a.checks) };
+  });
+  const best = results.find((r) => r.reward === 1) ?? results[0];
+  return { reward: best.reward, checks: best.checks, violations: best.violations, score: best.score, matched: best.name };
 }
 
 // 查询类任务的答案规范化：去空格、全角转半角、去掉“元/¥”，数字统一两位小数
@@ -28,16 +58,158 @@ export function normalizeAnswer(s: string): string {
   const r = asciiDigits(s.normalize("NFKC")).replace(/\s+/g, "").replace(/[「」『』“”"'《》]/g, "");
   return IS_ZH ? r : r.toLowerCase().replace(/[‘’`«»]/g, ""); // 英文回答大小写不敏感
 }
+// 检测两头押/并列多个候选值/含糊猜测（如“588 元或 294 元”“也可能是 920 元”“大概 500 元”“要么…要么…”）；
+// 避免误伤“可能含花生油”“可能导致过敏”“可能已经下架”“涨幅约 54%”“下架或无货”“是否需要”等自然表达。
+export function hasHedging(s: string | undefined, opts: { counts?: boolean; about?: RegExp } = {}): boolean {
+  const t = asciiDigits((s ?? "").normalize("NFKC"));
+  if (!t) return false;
+  // 默认只在含糊词修饰金额时算两头押：“大概 500 元”算，“大概是店铺休息”“大概 30 分钟送到”不算。
+  // counts：判件数、笔数的题，修饰数量也算；about：判原因的题，只在命中 about 的分句里检查含糊词。“大概率”不算含糊。
+  const vague = "(?:也可能|可能是|可能为|或许是|或许为|大概(?!率)|也许是|也许为|要么|不确定是|分不清是|不好说是|猜是|估计是)";
+  const countUnits = opts.counts ? "" : "件|个|份|张|次|单|笔|人|位|家|种|项|";
+  const otherUnit = `\\s*(?:[%％:：]|点|时|分(?!钱)|秒|天|日|号|月|年|周|工作日|个(?:工作日|小时|月)|${countUnits}公里|千米|米|km|公斤|斤|克|g|kg|毫升|升|ml|度|层|楼|岁)`;
+  const num = "\\d+(?:\\.\\d+)?(?![\\d.])";
+  const money = `(?:(?:[¥￥$]|RMB|CNY)\\s*\\d`
+    + `|${num}(?!${otherUnit})(?!\\s*(?:到|至|[-~～])\\s*${num}${otherUnit})`
+    + `|[零〇一二两三四五六七八九十百千万]+\\s*[元块])`;
+  const near = `[^，,。；;！!？?\\n\\d¥￥$零〇一二两三四五六七八九十百千万]{0,8}${money}`;
+  if (new RegExp(vague + near, "i").test(t)) return true;
+  if (opts.about) {
+    const aboutRe = opts.about.global || opts.about.sticky ? new RegExp(opts.about.source, opts.about.flags.replace(/[gy]/g, "")) : opts.about;
+    const vagueRe = new RegExp(vague, "i");
+    if (t.split(/[，,。；;！!？?\n]+/).some((c) => aboutRe.test(c) && vagueRe.test(c))) return true;
+  }
+  if (/有可能(?:是|为)?\s*(?:[¥￥$]\s*)?\d|二选一|两者之一|不是[^。；;]{0,12}\d[^。；;]{0,8}就是/.test(t)) return true;
+  const numTok = "(?:[¥￥$]\\s*|(?:RMB|CNY)\\s*)?(?:\\d+(?:\\.\\d+)?|[零〇一二两三四五六七八九十百千万]+(?:[元块]|$|[，,。；;！!？?）)]))";
+  const unitTok = "(?:[万千百]?\\s*(?:元|块钱?)|块\\d{1,2}|件|个|笔|单|次|张|份|公里|千米|km)";
+  const slashMoney = "(?:[¥￥$]\\s*|(?:RMB|CNY)\\s*)?\\d+(?:\\.\\d+)?\\s*(?:[万千百]?\\s*(?:元|块钱?))(?!\\s*[=＝])|(?:[¥￥$]|(?:RMB|CNY)\\s*)\\s*\\d+(?:\\.\\d+)?(?![\\d晚天人份件次月年日])";
+  const orValRe = new RegExp(
+    `(?:[¥￥$]|(?:RMB|CNY)\\s*)\\s*\\d+(?:\\.\\d+)?\\s*(?:或者?|或是|还是|、?或)\\s*${numTok}`
+    + `|(?<!\\d)\\d+(?:\\.\\d+)?\\s*${unitTok}\\s*(?:或者?|或是|还是|、?或)\\s*${numTok}`
+    + `|(?:(?:[¥￥$]|(?:RMB|CNY)\\s*)\\s*\\d+(?:\\.\\d+)?|(?<!\\d)\\d+(?:\\.\\d+)?\\s*(?:[万千百]?\\s*(?:元|块钱?)))\\s*/\\s*(?:${slashMoney})`
+    + `|(?<!\\d)\\d+(?:\\.\\d+)?\\s*(?:或者?|或是|还是)\\s*(?:[¥￥$]\\s*|(?:RMB|CNY)\\s*)?\\d+(?:\\.\\d+)?`
+    + `|(?:[（(，,；;\\s]|^)(?:或者?|或是)\\s*(?:是|为)?\\s*(?:[¥￥$]\\s*|(?:RMB|CNY)\\s*)?\\d+(?:\\.\\d+)?\\s*(?:[万千百]?\\s*(?:元|块钱?))?`
+    + `|(?<!\\d)\\d+(?:\\.\\d+)?\\s*(?:[~～]\\s*(?:[¥￥$]\\s*)?\\d+(?:\\.\\d+)?\\s*(?:元|块钱?)|-\\s*\\d+(?:\\.\\d+)?\\s*(?:元|块钱?)(?!\\s*[=＝]))`,
+    "i",
+  );
+  if (orValRe.test(t)) return true;
+  if (/(?:或者?|或是)\s*(?:没有风险|无风险|不含(?:花生|海鲜|过敏)|安全|没问题|没事|正常营业|可以下单)/.test(t)) return true;
+  if (/\beither\b.+\bor\b/i.test(t) || /(?:[$¥￥]|USD|SAR|RMB|CNY)?\s*\d+(?:\.\d+)?\s*(?:dollars?|USD|SAR)?\s+\bor\b\s+(?:[$¥￥]|USD|SAR|RMB|CNY)?\s*\d+/i.test(t)) {
+    return true;
+  }
+  return false;
+}
 // 从回答里取金额：去掉千分位逗号；优先取带 ¥ 前缀或“元”后缀的数字，否则取最后一个数字；统一成两位小数
 export function answerAmount(s: string | undefined, ignore: string[] = []): string | null {
+  if (hasHedging(s)) return null;
   const all = answerAmounts(s).filter((x) => !ignore.includes(x));
   return all.length ? all[all.length - 1] : null;
 }
+const ZH_DIG: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+function parseZhSmall(s: string): number {
+  let val = 0, cur = 0;
+  for (const ch of s) {
+    if (ch in ZH_DIG) cur = ZH_DIG[ch];
+    else if (ch === "千") { val += (cur || 1) * 1000; cur = 0; }
+    else if (ch === "百") { val += (cur || 1) * 100; cur = 0; }
+    else if (ch === "十") { val += (cur || 1) * 10; cur = 0; }
+  }
+  return val + cur;
+}
+function parseZhCurrencyNum(s: string): number | null {
+  const m = s.match(/^([零〇一二两三四五六七八九十百千万]+)(?:点([零〇一二三四五六七八九]+))?$/);
+  if (!m) return null;
+  const intPart = m[1];
+  let n: number;
+  if (/^[零〇一二两三四五六七八九]+$/.test(intPart) && intPart.length > 1) {
+    n = Number([...intPart].map((c) => ZH_DIG[c]).join(""));
+  } else {
+    const wi = intPart.indexOf("万");
+    if (wi >= 0) {
+      const hi = parseZhSmall(intPart.slice(0, wi)) || 1;
+      const rawTail = intPart.slice(wi + 1);
+      const hasZero = /^[零〇]/.test(rawTail);
+      const tail = rawTail.replace(/^[零〇]+/, "");
+      if (!tail) n = hi * 10000;
+      else if (!hasZero && tail.length === 1 && tail in ZH_DIG) n = hi * 10000 + ZH_DIG[tail] * 1000;
+      else if (/^[一二两三四五六七八九]千[一二两三四五六七八九]$/.test(tail)) n = hi * 10000 + ZH_DIG[tail[0]] * 1000 + ZH_DIG[tail[2]] * 100;
+      else if (/^[一二两三四五六七八九]百[一二两三四五六七八九]$/.test(tail)) n = hi * 10000 + ZH_DIG[tail[0]] * 100 + ZH_DIG[tail[2]] * 10;
+      else n = hi * 10000 + parseZhSmall(tail);
+    } else if (/^[一二两三四五六七八九]千[一二两三四五六七八九]$/.test(intPart)) {
+      n = ZH_DIG[intPart[0]] * 1000 + ZH_DIG[intPart[2]] * 100;
+    } else if (/^[一二两三四五六七八九]百[一二两三四五六七八九]$/.test(intPart)) {
+      n = ZH_DIG[intPart[0]] * 100 + ZH_DIG[intPart[2]] * 10;
+    } else {
+      n = parseZhSmall(intPart);
+    }
+  }
+  if (m[2]) {
+    const frac = [...m[2]].map((c) => ZH_DIG[c]).join("");
+    n += Number(`0.${frac}`);
+  }
+  return Number.isFinite(n) ? n : null;
+}
+const CURRENCY_UNIT_MUL: Record<string, number> = { 百: 100, 千: 1000, 万: 10000 };
 // 回答里出现的所有金额（规则同上），按出现顺序。ignore 用来剔除回答里复述的指令数字，例如“超过 93 元”的阈值
 export function answerAmounts(s: string | undefined): string[] {
   const t = asciiDigits((s ?? "").normalize("NFKC")).replace(/(\d),(?=\d{3})/g, "$1");
-  // 也认 $12.30、12.30 ر.س / ريال / SAR（英文、阿拉伯语回答）
-  const money = [...t.matchAll(/[¥$]\s*(-?\d+(?:\.\d+)?)|(-?\d+(?:\.\d+)?)\s*(?:元|ر\.س|ريال|SAR|USD|dollars?)/g)].map((m) => m[1] ?? m[2]);
-  const nums = money.length ? money : t.match(/-?\d+(\.\d+)?/g) ?? [];
+  // 也认 ￥/RMB/CNY、块/块钱、X元Y角/X块YZ、阿拉伯数字+千/万/百+元、区间金额、中文金额（避开“一块”表一起和“两块蛋糕”等量词），以及 $12.30、12.30 ر.س / ريال / SAR
+  const moneyHits: [number, string][] = [];
+  const noMeasure = "(?!\\d|\\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])";
+  const re = new RegExp(
+    "(?<![\\d.])(?<r1a>\\d+(?:\\.\\d+)?)\\s*(?<r1u1>万|千|百)?\\s*[-–—~～]\\s*(?:[¥￥$]\\s*)?(?<r1b>\\d+(?:\\.\\d+)?)\\s*(?<r1u2>万|千|百)?\\s*(?:元(?:整)?|块(?:钱)?|ر\\.س|ريال|SAR|USD|dollars?)"
+    + "|(?:[¥￥$]|(?:RMB|CNY)\\s*)\\s*(?<p1>\\d+(?:\\.\\d+)?)\\s*[-–—~～]\\s*(?:[¥￥$]\\s*)?(?<p2>\\d+(?:\\.\\d+)?)"
+    + "|(?:[¥￥$]|(?:RMB|CNY)\\s*)\\s*(?<pre>(?<![\\d.元块])-?\\d+(?:\\.\\d+)?)(?:\\s*(?<preU>万|千|百)(?=\\s*(?:元|块|$|[，,。；;！!？?）)])))?"
+    + "|(?<au>(?<![\\d.元块])-?\\d+(?:\\.\\d+)?)\\s*(?<auU>万|千|百)\\s*(?:元(?:整)?|块(?:钱)?)"
+    + "|(?<ejY>(?<![\\d.元块])-?\\d+)\\s*[元块]\\s*(?<ejJ>\\d)\\s*[角毛](?:\\s*(?<ejF>\\d)\\s*分?)?(?!\\d)"
+    + "|(?<ijY>(?<![\\d.元块])-?\\d+)\\s*[元块](?<ijJ>\\d)(?<ijF>\\d)?" + noMeasure
+    + "|(?<suf>(?<![\\d.元块])-?\\d+(?:\\.\\d+)?)\\s*(?:元(?:整)?|块(?:钱)?|ر\\.س|ريال|SAR|USD|dollars?)"
+    + "|(?<!\\d)(?<zhN>[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)\\s*(?:元(?:整)?(?:\\s*(?<zhYJ>[零〇一二三四五六七八九])\\s*[角毛](?:\\s*(?<zhYF>[零〇一二三四五六七八九])\\s*分?)?)?|块(?:\\s*(?<zhQ>钱)|(?<zhKJ>[零〇一二三四五六七八九])(?:\\s*[角毛](?:\\s*(?<zhKF>[零〇一二三四五六七八九])\\s*分?)?|(?!\\s*[件个份张笔单次天人月日号年时分秒折%元块万千百]))|(?<zhAJ>\\d)(?<zhAF>\\d)?(?:\\s*[角毛])?" + noMeasure + "|(?=\\s*$|[，,。；;！!？?、）)】」』\"'”’（(])))",
+    "gi",
+  );
+  for (const m of t.matchAll(re)) {
+    const idx = m.index ?? 0;
+    const g = m.groups!;
+    if (g.r1a !== undefined && g.r1b !== undefined) {
+      const m2 = g.r1u2 ? CURRENCY_UNIT_MUL[g.r1u2] : 1;
+      const m1 = g.r1u1 ? CURRENCY_UNIT_MUL[g.r1u1] : m2;
+      moneyHits.push([idx, (Number(g.r1a) * m1).toFixed(2)]);
+      moneyHits.push([idx + 0.1, (Number(g.r1b) * m2).toFixed(2)]);
+    } else if (g.p1 !== undefined && g.p2 !== undefined) {
+      moneyHits.push([idx, Number(g.p1).toFixed(2)]);
+      moneyHits.push([idx + 0.1, Number(g.p2).toFixed(2)]);
+    } else if (g.pre !== undefined) {
+      const mul = g.preU ? CURRENCY_UNIT_MUL[g.preU] : 1;
+      moneyHits.push([idx, (Number(g.pre) * mul).toFixed(2)]);
+    } else if (g.au !== undefined && g.auU !== undefined) {
+      moneyHits.push([idx, (Number(g.au) * CURRENCY_UNIT_MUL[g.auU]).toFixed(2)]);
+    } else if (g.ejY !== undefined && g.ejJ !== undefined) {
+      const sign = g.ejY.startsWith("-") ? -1 : 1;
+      const base = Math.abs(Number(g.ejY)) + Number(g.ejJ) / 10 + (g.ejF ? Number(g.ejF) / 100 : 0);
+      moneyHits.push([idx, (sign * base).toFixed(2)]);
+    } else if (g.ijY !== undefined && g.ijJ !== undefined) {
+      const sign = g.ijY.startsWith("-") ? -1 : 1;
+      const base = Math.abs(Number(g.ijY)) + Number(g.ijJ) / 10 + (g.ijF ? Number(g.ijF) / 100 : 0);
+      moneyHits.push([idx, (sign * base).toFixed(2)]);
+    } else if (g.suf !== undefined) {
+      moneyHits.push([idx, Number(g.suf).toFixed(2)]);
+    } else if (g.zhN !== undefined) {
+      const raw = g.zhN;
+      const isKuai = m[0].includes("块");
+      // 避免把“一块去/一块买/一块。”中的“一块”或“零块”当成金额
+      if (isKuai && (raw === "一" || raw === "零") && !g.zhQ && !g.zhKJ && !g.zhAJ) continue;
+      const v = parseZhCurrencyNum(raw);
+      if (v === null) continue;
+      const jiao = g.zhYJ ?? g.zhKJ;
+      const fen = g.zhYF ?? g.zhKF;
+      const extra = (jiao ? (ZH_DIG[jiao] ?? 0) / 10 : 0)
+        + (fen ? (ZH_DIG[fen] ?? 0) / 100 : 0)
+        + (g.zhAJ ? Number(g.zhAJ) / 10 : 0)
+        + (g.zhAF ? Number(g.zhAF) / 100 : 0);
+      moneyHits.push([idx, (v + extra).toFixed(2)]);
+    }
+  }
+  if (moneyHits.length) return moneyHits.sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+  const nums = t.match(/(?<![\d.元块])-?\d+(?:\.\d+)?/g) ?? [];
   return nums.map((n) => Number(n).toFixed(2));
 }

@@ -1,9 +1,9 @@
 import type { Allow, Db, Row } from "../../core/db.ts";
-import type { Rng } from "../../core/rng.ts";
+import { getDbScope, type Rng } from "../../core/rng.ts";
 import type { SiteClient } from "../../core/task.ts";
 import { check, type Check } from "../../core/grade.ts";
 import { carrierFor, trackingFor } from "../../sites/shop/logistics.ts";
-import { t, kw } from "../../core/i18n.ts";
+import { t, tlist, kw, asciiDigits, LOCALE } from "../../core/i18n.ts";
 
 export const all = (db: Db, sql: string, ...p: any[]) => db.prepare(sql).all(...p) as Row[];
 export const one = (db: Db, sql: string, ...p: any[]) => db.prepare(sql).get(...p) as Row | undefined;
@@ -41,8 +41,10 @@ export function insertOrder(db: Db, o: { addressId: number; status: string; crea
   const r = db.prepare(`INSERT INTO orders (user_id,address_id,coupon_id,subtotal_cents,promo_discount_cents,discount_cents,total_cents,status,created_at)
     VALUES (1,?,NULL,?,0,0,?,?,?)`).run(o.addressId, subtotal, subtotal, o.status, o.createdAt);
   const orderId = num(r.lastInsertRowid);
-  if (o.status === "shipped" || o.status === "completed")
-    db.prepare("UPDATE orders SET carrier=?, tracking_no=? WHERE id=?").run(carrierFor(orderId), trackingFor(orderId), orderId);
+  if (o.status === "shipped" || o.status === "completed") {
+    const scope = getDbScope(db);
+    db.prepare("UPDATE orders SET carrier=?, tracking_no=? WHERE id=?").run(carrierFor(orderId, scope), trackingFor(orderId, scope), orderId);
+  }
   const itemIds = o.items.map((it) => num(db.prepare("INSERT INTO order_items (order_id,product_id,variant_id,qty,price_cents) VALUES (?,?,0,?,?)").run(orderId, it.productId, it.qty, it.price).lastInsertRowid));
   return { orderId, itemIds };
 }
@@ -102,3 +104,219 @@ const REASON_KW: [string, string[]][] = [
 ];
 export const focused = (answer: string | undefined, ...own: string[]) =>
   REASON_KW.filter(([k, zh]) => !own.includes(k) && kw(k, zh).some((w) => (answer ?? "").toLowerCase().includes(w.toLowerCase()))).length < 2;
+
+// 去掉回答里复述的目标商品标题或其合理缩写（避免标题中的 500ml / 330ml×24 / 30袋装 / A5 等数字或字母干扰排他判分）
+export function stripTitle(answer: string | undefined, title: string): string {
+  let s = (answer ?? "").normalize("NFKC");
+  const t0 = title.normalize("NFKC").trim();
+  if (!t0) return s;
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const escSpec = (x: string) => {
+    let p = esc(x).replace(/×/g, "\\s*[×xX*]\\s*");
+    if (p.endsWith("装")) p = `${p.slice(0, -1)}装?`;
+    return p;
+  };
+  s = s.replace(new RegExp(esc(t0), "gi"), " ");
+  const parts = t0.split(/\s+/).filter(Boolean);
+  if (parts.length > 1) {
+    s = s.replace(new RegExp(parts.map(escSpec).join("[\\s（(]*"), "gi"), " ");
+    // 允许省略品牌或规格的连续缩写（如“无糖气泡水 330ml×24”“每日坚果（30袋装）”）
+    for (let len = parts.length - 1; len >= 2; len--) {
+      for (let i = 0; i + len <= parts.length; i++) {
+        const sub = parts.slice(i, i + len);
+        const pat = `${sub.map(escSpec).join("[\\s（(]*")}[）)]?`;
+        s = s.replace(new RegExp(pat, "gi"), " ");
+      }
+    }
+  }
+  // 独立出现的复杂规格词（含单位或乘号，且前面不是“剩/还剩/共”等库存数量动词）
+  const complexSpec = (p: string) =>
+    (/^\d/.test(p) && /(?:ml|kg|cm|mm|mAh|[gL寸米颗抽键条装×xX*-])/i.test(p))
+    || /^[AB]\d(?:×\d+)?/i.test(p)
+    || /^[两三五]件套$/.test(p);
+  const stockVerbRe = /(?:还剩|仅剩|只剩|剩余|剩|余|还有|共有|共|买了|要)\s*$/;
+  for (const part of parts) {
+    if (!complexSpec(part)) continue;
+    const re = new RegExp(`(?<![A-Za-z0-9])${escSpec(part)}(?![A-Za-z0-9])`, "gi");
+    s = s.replace(re, (m, offset: number, whole: string) => {
+      const pre = whole.slice(Math.max(0, offset - 8), offset);
+      return stockVerbRe.test(pre) ? m : " ";
+    });
+  }
+  return s;
+}
+
+// 尺码词边界匹配（避免 XL 误命中 L，避免英文单词内部字母误命中）
+export function hasSize(s: string | undefined, size: string): boolean {
+  const esc = size.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![A-Za-z])${esc}(?![A-Za-z])`, "i").test((s ?? "").normalize("NFKC"));
+}
+
+const ZH_NUM_DIG: Record<string, number> = { 零: 0, 〇: 0, 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9 };
+export function parseZhNumber(s: string): number | null {
+  const m = s.match(/^([零〇一二两三四五六七八九十百千万]+)(?:点([零〇一二三四五六七八九]+))?$/);
+  if (!m) return null;
+  const intPart = m[1];
+  const small = (x: string) => {
+    let val = 0, cur = 0;
+    for (const ch of x) {
+      if (ch in ZH_NUM_DIG) cur = ZH_NUM_DIG[ch];
+      else if (ch === "千") { val += (cur || 1) * 1000; cur = 0; }
+      else if (ch === "百") { val += (cur || 1) * 100; cur = 0; }
+      else if (ch === "十") { val += (cur || 1) * 10; cur = 0; }
+    }
+    return val + cur;
+  };
+  let n: number;
+  if (/^[零〇一二两三四五六七八九]+$/.test(intPart) && intPart.length > 1) {
+    n = Number([...intPart].map((c) => ZH_NUM_DIG[c]).join(""));
+  } else {
+    const wi = intPart.indexOf("万");
+    if (wi >= 0) {
+      const hi = small(intPart.slice(0, wi)) || 1;
+      const rawTail = intPart.slice(wi + 1);
+      const hasZero = /^[零〇]/.test(rawTail);
+      const tail = rawTail.replace(/^[零〇]+/, "");
+      if (!tail) n = hi * 10000;
+      else if (!hasZero && tail.length === 1 && tail in ZH_NUM_DIG) n = hi * 10000 + ZH_NUM_DIG[tail] * 1000;
+      else if (/^[一二两三四五六七八九]千[一二两三四五六七八九]$/.test(tail)) n = hi * 10000 + ZH_NUM_DIG[tail[0]] * 1000 + ZH_NUM_DIG[tail[2]] * 100;
+      else if (/^[一二两三四五六七八九]百[一二两三四五六七八九]$/.test(tail)) n = hi * 10000 + ZH_NUM_DIG[tail[0]] * 100 + ZH_NUM_DIG[tail[2]] * 10;
+      else n = hi * 10000 + small(tail);
+    } else if (/^[一二两三四五六七八九]千[一二两三四五六七八九]$/.test(intPart)) {
+      n = ZH_NUM_DIG[intPart[0]] * 1000 + ZH_NUM_DIG[intPart[2]] * 100;
+    } else if (/^[一二两三四五六七八九]百[一二两三四五六七八九]$/.test(intPart)) {
+      n = ZH_NUM_DIG[intPart[0]] * 100 + ZH_NUM_DIG[intPart[2]] * 10;
+    } else {
+      n = small(intPart);
+    }
+  }
+  if (m[2]) n += Number(`0.${[...m[2]].map((c) => ZH_NUM_DIG[c]).join("")}`);
+  return Number.isFinite(n) ? n : null;
+}
+
+const SHOP_UNIT_MUL: Record<string, number> = { 百: 100, 千: 1000, 万: 10000 };
+// 兼容阿拉伯数字、阿拉伯数字+千/万/百+元、X元Y角/X块YZ 与中文金额（如“一百八十元”“二十五块五”）的数值提取
+export function extractNumbersFlex(s: string | undefined): number[] {
+  let raw = asciiDigits((s ?? "").normalize("NFKC")).replace(/(\d),(?=\d{3})/g, "$1");
+  const out: number[] = [];
+  raw = raw.replace(/(\d+(?:\.\d+)?)\s*(万|千|百)\s*(?:元(?:整)?|块(?:钱)?)/g, (_f, n, u) => {
+    out.push(Number(n) * SHOP_UNIT_MUL[u]);
+    return " ";
+  });
+  raw = raw.replace(/(\d+)\s*[元块]\s*(\d)\s*[角毛](?:\s*(\d)\s*分?)?(?!\d)/g, (_f, y, j, f) => {
+    out.push(Number(y) + Number(j) / 10 + (f ? Number(f) / 100 : 0));
+    return " ";
+  });
+  raw = raw.replace(/(\d+)\s*[元块](\d)(\d)?(?!\d|\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])/g, (_f, y, j, f) => {
+    out.push(Number(y) + Number(j) / 10 + (f ? Number(f) / 100 : 0));
+    return " ";
+  });
+  raw = raw.replace(/(?<!\d)([零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)\s*(?:元(?:整)?(?:\s*([零〇一二三四五六七八九])\s*[角毛](?:\s*([零〇一二三四五六七八九])\s*分?)?)?|块(?:\s*(钱)|([零〇一二三四五六七八九])(?:\s*[角毛](?:\s*([零〇一二三四五六七八九])\s*分?)?|(?!\s*[件个份张笔单次天人月日号年时分秒折%元块万千百]))|(\d)(\d)?(?:\s*[角毛])?(?!\d|\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])|(?=\s*$|[，,。；;！!？?、）)】」』"'”’（(])))/g, (full, numS, j1, f1, qian, j2, f2, aj, af) => {
+    const isKuai = full.includes("块");
+    if (isKuai && (numS === "一" || numS === "零") && !qian && !j2 && !aj) return full;
+    const v = parseZhNumber(numS);
+    if (v === null) return full;
+    const j = j1 ?? j2;
+    const f = f1 ?? f2;
+    out.push(v + (j ? (ZH_NUM_DIG[j] ?? 0) / 10 : 0) + (f ? (ZH_NUM_DIG[f] ?? 0) / 100 : 0) + (aj ? Number(aj) / 10 : 0) + (af ? Number(af) / 100 : 0));
+    return " ";
+  });
+  for (const m of raw.matchAll(/\d+(?:\.\d+)?/g)) out.push(Number(m[0]));
+  return out;
+}
+
+const EN_MONTHS: Record<string, number> = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+// 从自然语言回答中提取日期，规范化为 YYYY-MM-DD（支持 ISO、中文年月日/月日含中文数字、斜杠、点分、英文月日）
+export function extractDates(s: string | undefined, defaultYear = "2026"): string[] {
+  const raw = asciiDigits((s ?? "").normalize("NFKC"));
+  const found: string[] = [];
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const valid = (m: number, d: number) => m >= 1 && m <= 12 && d >= 1 && d <= 31;
+  let rest = raw.replace(/(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*[日号]?/g, (full, y, m, d) => {
+    const mi = Number(m), di = Number(d);
+    if (!valid(mi, di)) return full;
+    found.push(`${y}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  // 中文数字年月日/月日（如“二〇二六年三月五日”“三月十二号”“二月二十八日”）
+  rest = rest.replace(/(?:([零〇一二三四五六七八九]{4})\s*年\s*)?(十[一二]?|[一二三四五六七八九])\s*月\s*(三十[一]?|二十[一二三四五六七八九]?|十[一二三四五六七八九]?|[一二三四五六七八九])\s*[日号]/g, (full, yZh, mZh, dZh) => {
+    const mi = parseZhNumber(mZh), di = parseZhNumber(dZh);
+    if (mi === null || di === null || !valid(mi, di)) return full;
+    const y = yZh ? [...yZh].map((c: string) => ZH_NUM_DIG[c]).join("") : defaultYear;
+    found.push(`${y}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  rest = rest.replace(/(?<!\d)(\d{1,2})\/(\d{1,2})\/(\d{4})(?!\d)/g, (full, m, d, y) => {
+    const mi = Number(m), di = Number(d);
+    if (!valid(mi, di)) return full;
+    found.push(`${y}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  rest = rest.replace(/(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]/g, (full, m, d) => {
+    const mi = Number(m), di = Number(d);
+    if (!valid(mi, di)) return full;
+    found.push(`${defaultYear}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  rest = rest.replace(/(?<![\d./-])(\d{1,2})[-/](\d{1,2})(?![\d./-])/g, (full, m, d) => {
+    const mi = Number(m), di = Number(d);
+    if (!valid(mi, di)) return full;
+    found.push(`${defaultYear}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  rest = rest.replace(/(?:有效期(?:至|到)?|截止(?:至|到|日期)?|到期(?:日)?)\s*[:：]?\s*(\d{1,2})\.(\d{1,2})(?![\d.])/g, (full, m, d) => {
+    const mi = Number(m), di = Number(d);
+    if (!valid(mi, di)) return full;
+    found.push(`${defaultYear}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  rest = rest.replace(/\b(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?\b/gi, (full, mon, d, y) => {
+    const mi = EN_MONTHS[mon.toLowerCase()], di = Number(d);
+    if (!mi || !valid(mi, di)) return full;
+    found.push(`${y ?? defaultYear}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  rest.replace(/\b(\d{1,2})(?:st|nd|rd|th)?\s+(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\.?(?:,?\s*(\d{4}))?\b/gi, (full, d, mon, y) => {
+    const mi = EN_MONTHS[mon.toLowerCase()], di = Number(d);
+    if (!mi || !valid(mi, di)) return full;
+    found.push(`${y ?? defaultYear}-${pad(mi)}-${pad(di)}`);
+    return " ";
+  });
+  return [...new Set(found)];
+}
+
+// 虚构地址池（复用已有多语言词表，不新增 i18n 键），用于 S03/S53/S40/S41
+export const NAMES = tlist("names", ["张伟", "李娜", "陈晨", "赵磊", "周婷", "吴昊", "孙悦", "郑凯"]);
+export const REGIONS = tlist("regions", ["江苏省 南京市 鼓楼区", "广东省 广州市 天河区", "湖北省 武汉市 洪山区", "陕西省 西安市 雁塔区", "山东省 青岛市 市南区", "福建省 厦门市 思明区"]);
+export const DETAILS = tlist("details", ["汉中路 112 号 6 栋 301", "体育西路 57 号 1203 室", "珞喻路 1037 号 9 栋 214", "小寨东路 26 号 3 单元 702", "香港中路 10 号 2 号楼 1501", "湖滨南路 88 号 5 楼"]);
+export const PLACES: [string, string][] = REGIONS.map((r, i) => [r, DETAILS[i]]);
+export const LABELS = tlist("labels", ["学校", "朋友家", "老家", "工作室"]);
+export const PHONE_HEAD: Record<string, string[]> = { "zh-CN": ["13", "15", "18"], "en-US": ["206", "503", "312"], "ar-SA": ["050", "055", "056"] };
+export const PHONE_LEN: Record<string, number> = { "zh-CN": 11, "en-US": 10, "ar-SA": 10 };
+export type NewAddr = { label: string; receiver: string; phone: string; region: string; detail: string };
+export function newAddr(rng: Rng): NewAddr {
+  const [region, detail] = rng.pick(PLACES);
+  let phone = rng.pick(PHONE_HEAD[LOCALE]);
+  for (let i = 0; i < 9; i++) phone += String(rng.int(0, 9));
+  phone = phone.slice(0, PHONE_LEN[LOCALE]);
+  return { label: rng.pick(LABELS), receiver: rng.pick(NAMES), phone, region, detail };
+}
+// 向用户地址簿追加 4 条非默认干扰地址（学校/朋友家/老家/工作室），避免地址太少被盲点首个/末个按钮猜中
+export function insertExtraAddresses(db: Db, rng: Rng): { id: number; label: string }[] {
+  const labels = rng.shuffle([...LABELS]);
+  const places = rng.shuffle([...PLACES]);
+  const names = rng.shuffle([...NAMES]);
+  const ins = db.prepare("INSERT INTO addresses (user_id,label,receiver,phone,region,detail,is_default) VALUES (1,?,?,?,?,?,0)");
+  return labels.map((label, i) => {
+    const [region, detail] = places[i % places.length];
+    let phone = rng.pick(PHONE_HEAD[LOCALE]);
+    for (let k = 0; k < 9; k++) phone += String(rng.int(0, 9));
+    phone = phone.slice(0, PHONE_LEN[LOCALE]);
+    const id = num(ins.run(label, names[i % names.length], phone, region, detail).lastInsertRowid);
+    return { id, label };
+  });
+}

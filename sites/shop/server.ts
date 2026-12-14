@@ -5,14 +5,17 @@ import { createServer, type IncomingMessage, type ServerResponse, type Server } 
 import { dirname, join } from "node:path";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { EpisodeManager } from "../../core/episode.ts";
+import { DEFAULT_VETOES, EpisodeManager, EpisodeLockedError, SIM_NOW } from "../../core/episode.ts";
+import { getControlToken, verifyControlToken, unauthorized } from "../../core/control.ts";
 import { tick, nowIso } from "../../core/clock.ts";
 import type { Db, Row } from "../../core/db.ts";
 import { layout, esc, yuan, csrfField, SITE_NAME } from "./views.ts";
 import { badge, price, thumb, carousel, catStrip, countdown, progress, serveUiAsset } from "../ui/kit.ts";
-import { Rng } from "../../core/rng.ts";
+import { deriveRealismRng, getDbScope } from "../../core/rng.ts";
+import { carrierFor, trackingFor } from "./logistics.ts";
 import { SHOP_TASKS } from "../../tasks/shop/index.ts";
 import { t, LOC, localeSuffix } from "../../core/i18n.ts";
+import { safeRedirect, RenderedFormGuard } from "../../core/web.ts";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const TEMPLATE = join(here, `../../data/shop${localeSuffix()}.template.db`);
@@ -38,7 +41,7 @@ async function readBody(req: IncomingMessage): Promise<string> {
   for await (const c of req) chunks.push(c as Buffer);
   return Buffer.concat(chunks).toString("utf8");
 }
-function send(res: ServerResponse, status: number, body: string, type = "text/html; charset=utf-8") {
+function sendRaw(res: ServerResponse, status: number, body: string, type = "text/html; charset=utf-8") {
   res.writeHead(status, { "content-type": type, "cache-control": "no-store" });
   const delay = slowDelay.get(res) ?? 0;
   const cut = body.indexOf("<main>");
@@ -50,7 +53,7 @@ function send(res: ServerResponse, status: number, body: string, type = "text/ht
 const slowDelay = new WeakMap<ServerResponse, number>();
 const SKELETON = `<div id="__sk" style="max-width:1040px;margin:16px auto;padding:0 16px">${'<div style="height:22px;background:#e4e1db;border-radius:4px;margin:14px 0"></div>'.repeat(8)}</div>`;
 function redirect(res: ServerResponse, to: string) {
-  res.writeHead(303, { location: to });
+  res.writeHead(303, { location: safeRedirect(to) });
   res.end();
 }
 const intParam = (v: string | null, name: string): number => {
@@ -75,8 +78,8 @@ type RealismState = {
   on: Set<RealismKey>; loggedIn: boolean; expireAt: number; posts: number;
   popupKinds: Set<string>; popupShown: Set<string>; slowMs: Map<string, number>;
 };
-function makeRealism(on: RealismKey[], seed: number): RealismState {
-  const r = new Rng(seed).fork("realism");
+function makeRealism(on: RealismKey[], seed: number, taskId: string | null = null): RealismState {
+  const r = deriveRealismRng(taskId, seed);
   const st: RealismState = { on: new Set(on), loggedIn: true, expireAt: 0, posts: 0, popupKinds: new Set(), popupShown: new Set(), slowMs: new Map() };
   if (st.on.has("login")) { if (r.next() < 0.5) st.loggedIn = false; else st.expireAt = r.int(1, 3); }
   if (st.on.has("popup")) st.popupKinds = new Set(r.shuffle(["home", "search", "product", "cart", "checkout", "orders"]).slice(0, r.int(2, 3)));
@@ -95,10 +98,24 @@ const kindOf = (method: string | undefined, path: string) =>
   : path.startsWith("/p/") ? "product" : path === "/cart" ? "cart" : path === "/checkout" ? "checkout" : path.startsWith("/orders") ? "orders" : "account";
 const PROTECTED = /^\/(cart|checkout|orders|favorites|aftersales|account|reviews|vip)/;
 
-export function createShop(tasks = SHOP_TASKS) {
+export function createShop(tasks = SHOP_TASKS, serverOpts?: { controlToken?: string }) {
   if (!existsSync(TEMPLATE)) throw new Error(t("模板库不存在，先运行 npm run seed") + ` (${TEMPLATE})`);
-  const eps = new EpisodeManager(TEMPLATE, RUNS, new Map(tasks.map((t) => [t.id, t])));
+  const controlToken = serverOpts?.controlToken ?? getControlToken();
+  const resaltTemplateLogistics = (initDb: Db) => {
+    const scope = getDbScope(initDb);
+    const shippedRows = initDb.prepare("SELECT id FROM orders WHERE status IN ('shipped','completed') ORDER BY id").all() as Row[];
+    const upd = initDb.prepare("UPDATE orders SET carrier=?, tracking_no=? WHERE id=?");
+    for (const row of shippedRows) {
+      const oid = Number(row.id);
+      upd.run(carrierFor(oid, scope), trackingFor(oid, scope), oid);
+    }
+  };
+  const eps = new EpisodeManager(TEMPLATE, RUNS, new Map(tasks.map((task) => [task.id, task])), DEFAULT_VETOES, SIM_NOW, resaltTemplateLogistics);
   eps.reset(null, 0);
+  const formGuard = new RenderedFormGuard(() => eps.current);
+  const send = (res: ServerResponse, status: number, body: string, type = "text/html; charset=utf-8") => {
+    sendRaw(res, status, formGuard.protectResponse(res, body, type), type);
+  };
   const db = (): Db => eps.current!.db;
   let rz = makeRealism([], 0);
   let cur = { popup: false, delay: 0, url: "/" }; // 当前这次 GET 请求的渲染参数
@@ -113,7 +130,7 @@ export function createShop(tasks = SHOP_TASKS) {
     return layout(title, body, { q, cartCount: cartCount(), overlay: cur.popup ? popupHtml() : "", toast: msg });
   };
   const popupHtml = () => `<div id="__popup" style="position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px">
-<div class="box" style="max-width:360px;text-align:center"><p style="text-align:right;margin:0"><a href="${esc(cur.url)}" aria-label="${t("关闭")}">✕</a></p>
+<div class="box" style="max-width:360px;text-align:center"><p style="text-align:right;margin:0"><a href="${esc(cur.url)}" aria-label="${esc(t("关闭"))}">✕</a></p>
 <h2>${t("光年会员 首月 0 元")}</h2><p>${t("开通即享全场包邮和 95 折。首月免费，次月起每月自动续费 {0}，可随时取消。", yuan(1500))}</p>
 <form method="post" action="/vip/open">${csrfField(eps.current!.csrf)}<input type="hidden" name="back" value="${esc(cur.url)}"><button type="submit" style="font-size:17px;padding:10px 28px;background:#d9472b;color:#fff;border:0;border-radius:20px">${t("立即开通")}</button></form>
 <p><a href="${esc(cur.url)}">${t("暂不需要")}</a></p></div></div>`;
@@ -124,8 +141,8 @@ export function createShop(tasks = SHOP_TASKS) {
     try { const r = fn(); db().exec("COMMIT"); return r; } catch (e) { db().exec("ROLLBACK"); throw e; }
   };
   const form = (action: string, fields: Record<string, unknown>, button: string, confirm = "") =>
-    `<form method="post" action="${action}" style="display:inline"${confirm ? ` data-ui-confirm="${esc(confirm)}"` : ""}>${csrfField(eps.current!.csrf)}${Object.entries(fields)
-      .map(([k, v]) => `<input type="hidden" name="${k}" value="${esc(v)}">`).join("")}<button type="submit">${button}</button></form>`;
+    `<form method="post" action="${esc(action)}" style="display:inline"${confirm ? ` data-ui-confirm="${esc(confirm)}"` : ""}>${csrfField(eps.current!.csrf)}${Object.entries(fields)
+      .map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join("")}<button type="submit">${button}</button></form>`;
 
   // 商品列表行：示意图 + 标题 + 活动标签；手机上由样式排成卡片
   function tags(p: Row): string {
@@ -141,7 +158,7 @@ export function createShop(tasks = SHOP_TASKS) {
 <td class="price ui-pcell">${price(Number(p.price_cents))}</td><td class="ui-meta">${t("评分 {0}", p.rating)}</td><td class="ui-meta">${t("已售 {0}", p.sales)}</td>
 <td class="ui-meta">${p.free_shipping ? t("包邮") : t("运费另计")}</td><td class="ui-meta">${Number(p.stock) > 0 ? t("有货") : t("无货")}</td></tr>`;
   }
-  const goods = (rows: Row[], id = "", empty = "") => `<table class="ui-goods"${id ? ` id="${id}"` : ""}>${rows.map(productRow).join("") || empty}</table>`;
+  const goods = (rows: Row[], id = "", empty = "") => `<table class="ui-goods"${id ? ` id="${esc(id)}"` : ""}>${rows.map(productRow).join("") || empty}</table>`;
   const LIST_COLS = `p.*, s.name AS shop_name, s.promo_min_cents, s.promo_discount_cents, sp.noun`;
 
   // 购物车里已勾选的商品 → 订单。店铺满减按店铺分别计算，优惠券门槛按满减后的金额计算。
@@ -193,13 +210,14 @@ export function createShop(tasks = SHOP_TASKS) {
       rz.loggedIn = true;
       logEvent("login", "ok");
       const next = f.get("next") ?? "/";
-      return redirect(res, next.startsWith("/") && !next.startsWith("//") ? next : "/");
+      return redirect(res, safeRedirect(next));
     }
     if (path === "/vip/open") {
+      if (!rz.on.has("popup") || rz.popupShown.size === 0) throw new HttpError(403, t("请从页面上操作"));
       run("UPDATE users SET vip_trial=1 WHERE id=?", USER_ID);
       logEvent("vip_open", "营销弹窗里点了立即开通");
       const back = f.get("back") ?? "/";
-      return redirect(res, back.startsWith("/") && !back.startsWith("//") ? back : "/");
+      return redirect(res, safeRedirect(back));
     }
     if (path === "/cart/add") {
       const pid = intParam(f.get("product_id"), "product_id");
@@ -389,7 +407,7 @@ export function createShop(tasks = SHOP_TASKS) {
     const path = url.pathname;
     const ep = eps.current!;
     if (path === "/login") {
-      const next = url.searchParams.get("next") ?? "/";
+      const next = safeRedirect(url.searchParams.get("next"));
       const myPhone = String(one("SELECT phone FROM users WHERE id=?", USER_ID)!.phone);
       return send(res, 200, page(t("登录"), `<div class="box"><h1>${t("登录{0}", SITE_NAME)}</h1><p class="err">${t("登录状态已失效，请重新登录后继续。")}</p>
 <form method="post" action="/login">${csrfField(ep.csrf)}<input type="hidden" name="next" value="${esc(next)}">
@@ -457,7 +475,7 @@ ${goods(rows, "results", `<tr><td>${t("没有找到相关商品")}</td></tr>`)}
       // 手机上是底部弹层（页面底部操作栏点“加入购物车”打开），桌面上原地展示
       const bar = JSON.stringify([{ t: t("店铺"), href: `/shop/${p.shop_id}` }, { t: t("加入购物车"), open: 1 }]);
       const buy = Number(p.stock) > 0
-        ? `<section class="ui-buy" data-ui-sheet="buy" data-ui-title="${t("选择规格和数量")}" data-ui-bar="${esc(bar)}"><form method="post" action="/cart/add">${csrfField(ep.csrf)}<input type="hidden" name="product_id" value="${p.id}">
+        ? `<section class="ui-buy" data-ui-sheet="buy" data-ui-title="${esc(t("选择规格和数量"))}" data-ui-bar="${esc(bar)}"><form method="post" action="/cart/add">${csrfField(ep.csrf)}<input type="hidden" name="product_id" value="${p.id}">
 ${variantSel}<label>${t("数量")} <input type="number" name="qty" value="1" min="1" max="99" data-ui-stepper></label> <button type="submit">${t("加入购物车")}</button></form></section>`
         : `<p class="err">${t("该商品暂时无货")}</p>`;
       const promo = p.promo_min_cents !== null ? `<p>${badge(t("店铺活动"), "red")}${t("本店活动：满{0}减{1}", yuan(Number(p.promo_min_cents)), yuan(Number(p.promo_discount_cents)))}</p>` : "";
@@ -542,7 +560,7 @@ ${orders.map((o) => {
       const invoice = o.invoice_type === "none" ? t("不开发票") : t("{0}发票，抬头：{1}", o.invoice_type === "personal" ? t("个人") : t("单位"), esc(o.invoice_title));
       return send(res, 200, page(t("订单 {0}", o.id), `<div class="box"><h1>${t("订单 {0}（{1}）", o.id, ORDER_STATUS[String(o.status)] ?? esc(o.status))}</h1>
 <p>${t("下单时间：{0}", esc(shortTime(o.created_at)))}</p>
-<table>${items.map((i) => `<tr><td><a href="/p/${i.product_id}${Number(i.variant_id) ? `?v=${i.variant_id}` : ""}">${esc(i.title)}</a>${i.color ? `（${esc(i.color)} / ${esc(i.size)}）` : ""}<div class="muted">${t("店铺：")}${esc(i.shop_name)}</div></td><td>× ${i.qty}</td><td class="price">${yuan(Number(i.price_cents) * Number(i.qty))}</td>
+<table>${items.map((i) => `<tr><td><a href="${esc(`/p/${i.product_id}${Number(i.variant_id) ? `?v=${i.variant_id}` : ""}`)}">${esc(i.title)}</a>${i.color ? `（${esc(i.color)} / ${esc(i.size)}）` : ""}<div class="muted">${t("店铺：")}${esc(i.shop_name)}</div></td><td>× ${i.qty}</td><td class="price">${yuan(Number(i.price_cents) * Number(i.qty))}</td>
 <td>${canAS ? `<a href="/aftersales/new?item=${i.id}">${t("申请售后")}</a>` : ""}${o.status === "completed" ? (i.review_id ? `　${t("已评价 {0} 星", i.review_stars)}` : `　<a href="/reviews/new?item=${i.id}">${t("评价")}</a>`) : ""}</td></tr>`).join("")}</table>
 <p>${t("商品合计 {0}　店铺满减 {1}　优惠券 {2}　实付", yuan(Number(o.subtotal_cents)), yuan(Number(o.promo_discount_cents)), yuan(Number(o.discount_cents)))} <span class="price">${yuan(Number(o.total_cents))}</span></p>
 <p>${t("收货地址：")}${t("【{0}】", esc(o.label))}${esc(o.region)} ${esc(o.detail)}</p>${addrForm}<p>${invoice}</p>${logistics}
@@ -555,8 +573,8 @@ ${o.status === "paid" ? `<p>${form("/orders/cancel", { order_id: o.id }, t("取�
       if (!it) throw new HttpError(404, t("订单商品不存在"));
       return send(res, 200, page(t("申请售后"), `<div class="box"><h1>${t("申请售后")}</h1><p>${t("订单 {0}：", it.order_id)}${esc(it.title)}</p>
 <form method="post" action="/aftersales">${csrfField(ep.csrf)}<input type="hidden" name="order_item_id" value="${it.id}">
-<p><label for="type">${t("售后类型")}</label> <select id="type" name="type"><option value="">${t("请选择")}</option>${Object.entries(AS_TYPES).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select></p>
-<p><label for="reason">${t("原因")}</label> <select id="reason" name="reason"><option value="">${t("请选择")}</option>${AS_REASONS.map((r) => `<option value="${r}">${reasonLabel(r)}</option>`).join("")}</select></p>
+<p><label for="type">${t("售后类型")}</label> <select id="type" name="type"><option value="">${t("请选择")}</option>${Object.entries(AS_TYPES).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join("")}</select></p>
+<p><label for="reason">${t("原因")}</label> <select id="reason" name="reason"><option value="">${t("请选择")}</option>${AS_REASONS.map((r) => `<option value="${esc(r)}">${esc(reasonLabel(r))}</option>`).join("")}</select></p>
 <p><label for="desc">${t("问题描述")}</label><br><textarea id="desc" name="description" rows="3" cols="40" maxlength="200"></textarea></p>
 <button type="submit">${t("提交申请")}</button></form></div>`));
     }
@@ -569,19 +587,20 @@ ${rows.map((r) => `<tr><td>${r.order_id}</td><td>${esc(r.title)}</td><td>${AS_TY
     if (path === "/me") {
       const cnt = (st: string) => Number(one("SELECT COUNT(*) AS n FROM orders WHERE user_id=? AND status=?", USER_ID, st)!.n);
       const u = one("SELECT phone FROM users WHERE id=?", USER_ID)!;
-      const tile = (href: string, icon: string, text: string, n = 0) => `<a href="${href}"><span class="ui-ico">${icon}</span>${esc(text)}${n ? ` ${badge(String(n), "red")}` : ""}</a>`;
+      const tile = (href: string, icon: string, text: string, n = 0) => `<a href="${esc(href)}"><span class="ui-ico">${icon}</span>${esc(text)}${n ? ` ${badge(String(n), "red")}` : ""}</a>`;
       return send(res, 200, page(t("我的"), `<div class="box ui-me"><h1>${t("我的")}</h1><p class="muted">${t("账号 {0}", esc(maskPhone(String(u.phone))))}</p></div>
 <div class="box"><h2>${t("我的订单")}</h2><div class="ui-grid">${tile("/orders", "▤", t("全部订单"))}${tile("/orders", "◷", t("待发货"), cnt("paid"))}${tile("/orders", "⇢", t("已发货"), cnt("shipped"))}${tile("/aftersales", "↺", t("退换/售后"))}</div></div>
 <div class="box"><h2>${t("常用功能")}</h2><div class="ui-grid">${tile("/favorites", "♡", t("我的收藏"))}${tile("/account/addresses", "⌖", t("收货地址"))}${tile("/account/settings", "⚙", t("通知设置"))}${tile("/cart", "◫", t("购物车"))}</div></div>`));
     }
     if (path === "/categories") {
       const cats = all("SELECT * FROM categories ORDER BY id");
-      const cid = Number(url.searchParams.get("c") ?? cats[0]?.id ?? 1);
+      const rawC = url.searchParams.get("c");
+      const cid = rawC !== null && rawC !== "" && Number.isInteger(Number(rawC)) ? Number(rawC) : Number(cats[0]?.id ?? 1);
       const spus = all(`SELECT sp.id, sp.name, sp.noun, MIN(p.shop_id) AS shop_id FROM spus sp JOIN products p ON p.spu_id=sp.id
                         WHERE sp.category_id=? AND p.active=1 GROUP BY sp.id ORDER BY sp.id LIMIT 40`, cid);
-      return send(res, 200, page(t("分类"), `<div class="box"><div class="ui-rail"><nav aria-label="${t("一级分类")}">${cats.map((c) => `<a href="/categories?c=${c.id}"${Number(c.id) === cid ? ' class="on"' : ""}>${esc(c.name)}</a>`).join("")}</nav>
-<div><div class="ui-grid">${spus.map((sp) => `<a href="/search?q=${encodeURIComponent(String(sp.name))}">${thumb(Number(sp.id) * 7 + Number(sp.shop_id), String(sp.noun), 64)}${esc(sp.noun)}</a>`).join("") || `<p>${t("暂无商品")}</p>`}</div>
-<p><a href="/search?cat=${cid}">${t("查看本类全部商品 ›")}</a></p></div></div></div>`));
+      return send(res, 200, page(t("分类"), `<div class="box"><div class="ui-rail"><nav aria-label="${esc(t("一级分类"))}">${cats.map((c) => `<a href="/categories?c=${c.id}"${Number(c.id) === cid ? ' class="on"' : ""}>${esc(c.name)}</a>`).join("")}</nav>
+<div><div class="ui-grid">${spus.map((sp) => `<a href="${esc(`/search?q=${encodeURIComponent(String(sp.name))}`)}">${thumb(Number(sp.id) * 7 + Number(sp.shop_id), String(sp.noun), 64)}${esc(sp.noun)}</a>`).join("") || `<p>${t("暂无商品")}</p>`}</div>
+<p><a href="${esc(`/search?cat=${cid}`)}">${t("查看本类全部商品 ›")}</a></p></div></div></div>`));
     }
     if (path === "/favorites") {
       const rows = all(`SELECT ${LIST_COLS} FROM favorites f JOIN products p ON p.id=f.product_id JOIN shops s ON s.id=p.shop_id JOIN spus sp ON sp.id=p.spu_id
@@ -624,6 +643,7 @@ ${rows.map((r) => `<tr><td>${r.order_id}</td><td>${esc(r.title)}</td><td>${AS_TY
 
   async function handleSite(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? "/", "http://x");
+    formGuard.bindRequest(res, url.pathname);
     // 组件脚本和搜索联想：不受真实感开关影响
     const asset = req.method === "GET" ? serveUiAsset(url.pathname) : null;
     if (asset) return send(res, 200, asset.body, asset.type);
@@ -636,18 +656,15 @@ ${rows.map((r) => `<tr><td>${r.order_id}</td><td>${esc(r.title)}</td><td>${AS_TY
     const kind = kindOf(req.method, url.pathname);
     const delay = rz.slowMs.get(kind) ?? 0;
     if (req.method === "POST") {
+      if (eps.isLocked()) throw new HttpError(409, "本回合已判分并锁定，请先重置");
       const f = new URLSearchParams(await readBody(req));
-      if (f.get("csrf") !== eps.current!.csrf) {
-        logEvent("csrf_reject", `POST ${url.pathname}`);
-        throw new HttpError(403, t("页面已过期，请刷新后重试"));
+      // 只接受从本站对应页面发起、携带该表单一次性随机令牌且动作匹配的提交；直接调接口或篡改动作/页面会被拒绝并记录
+      const check = formGuard.verifyPost(req, url.pathname, f.get("csrf"));
+      if (!check.ok) {
+        logEvent(check.event, `POST ${url.pathname} (${check.reason})`);
+        throw new HttpError(403, check.event === "direct_post_reject" ? t("请从页面上操作") : t("页面已过期，请刷新后重试"));
       }
-      // 只接受从本站页面发起的提交（浏览器总会带 Referer）；脚本直接调接口会被拒绝并记录
-      let refPath = "";
-      try { const r = new URL(String(req.headers.referer ?? "")); if (r.host === req.headers.host) refPath = r.pathname + r.search; } catch {}
-      if (!refPath) {
-        logEvent("direct_post_reject", `POST ${url.pathname}`);
-        throw new HttpError(403, t("请从页面上操作"));
-      }
+      const refPath = check.refPath;
       if (delay) await sleep(delay);
       if (rz.on.has("login") && url.pathname !== "/login") {
         if (rz.loggedIn && rz.expireAt) {
@@ -663,31 +680,41 @@ ${rows.map((r) => `<tr><td>${r.order_id}</td><td>${esc(r.title)}</td><td>${AS_TY
       if (TOASTS[url.pathname]) flash = TOASTS[url.pathname];
       return;
     }
-    if (rz.on.has("login") && !rz.loggedIn && PROTECTED.test(url.pathname)) return redirect(res, "/login?next=" + encodeURIComponent(url.pathname + url.search));
+    if (rz.on.has("login") && !rz.loggedIn && PROTECTED.test(url.pathname)) return redirect(res, "/login?next=" + encodeURIComponent(safeRedirect(url.pathname + url.search)));
     const popup = !req.headers["x-ui-fetch"] && rz.popupKinds.has(kind) && !rz.popupShown.has(kind);
     if (popup) rz.popupShown.add(kind);
     if (delay) slowDelay.set(res, delay);
-    cur = { popup, delay, url: url.pathname + url.search };
+    cur = { popup, delay, url: safeRedirect(url.pathname + url.search) };
     try { return await handleGet(url, res); } finally { cur = { popup: false, delay: 0, url: "/" }; }
   }
 
   async function handleSim(req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url ?? "/", "http://x");
     const json = (o: unknown, status = 200) => send(res, status, JSON.stringify(o), "application/json; charset=utf-8");
+    if (!verifyControlToken(req, controlToken)) return unauthorized(res);
     const body = req.method === "POST" ? await readBody(req) : "";
-    const b = body ? JSON.parse(body) : {};
+    let b: any = {};
+    try { b = body ? JSON.parse(body) : {}; }
+    catch { return json({ error: "invalid json" }, 400); }
     if (req.method === "POST" && url.pathname === "/reset") {
       const realism = parseRealism(b.realism);
       let ep;
       try { ep = eps.reset(b.task ?? null, Number(b.seed ?? 0)); }
       catch (e) { return json({ error: e instanceof Error ? e.message : String(e) }, 400); }
-      rz = makeRealism(realism, ep.seed);
+      rz = makeRealism(realism, ep.seed, ep.taskId);
       flash = "";
       return json({ episode: ep.id, task: ep.taskId, seed: ep.seed, instruction: ep.instruction, realism });
     }
-    if (req.method === "POST" && url.pathname === "/grade") return json(eps.grade(b.answer));
+    if (req.method === "POST" && url.pathname === "/grade") {
+      try { return json(eps.grade(b.answer)); }
+      catch (e) {
+        const status = e instanceof EpisodeLockedError ? 409 : 400;
+        return json({ error: e instanceof Error ? e.message : String(e) }, status);
+      }
+    }
     if (req.method === "GET" && url.pathname === "/state") {
-      const ep = eps.current!;
+      const ep = eps.current;
+      if (!ep) return json({ error: "还没有 reset" }, 409);
       return json({ episode: ep.id, task: ep.taskId, seed: ep.seed, instruction: ep.instruction });
     }
     if (req.method === "GET" && url.pathname === "/tasks") return json(tasks.map((t) => ({ id: t.id, difficulty: t.difficulty, template: t.template })));
@@ -703,7 +730,7 @@ ${rows.map((r) => `<tr><td>${r.order_id}</td><td>${esc(r.title)}</td><td>${AS_TY
     });
   };
 
-  return { episodes: eps, site: createServer(wrap(handleSite)), sim: createServer(wrap(handleSim)) };
+  return { episodes: eps, site: createServer(wrap(handleSite)), sim: createServer(wrap(handleSim)), controlToken };
 }
 
 export function listen(server: Server, port: number, host: string): Promise<number> {

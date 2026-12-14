@@ -581,5 +581,10 @@
  "灰色": "Gray",
  "藏青": "Navy",
  "卡其": "Khaki",
- "下拉框 [{0}] 有 {1} 个选项包含「{2}」，请写完整的选项文字": "Dropdown [{0}] has {1} options containing \"{2}\"; write the full option text"
+ "下拉框 [{0}] 有 {1} 个选项包含「{2}」，请写完整的选项文字": "Dropdown [{0}] has {1} options containing \"{2}\"; write the full option text",
+ "我收藏的「{0}」，帮我买一件，寄到默认地址，不用优惠券。如果买不了，就别下单，告诉我原因和对应店铺名称。": "Buy one of \"{0}\" from my favorites and ship it to my default address, without using a coupon. If it can't be bought, don't place an order; tell me why and the name of the shop.",
+ "@list:names": [],
+ "@list:regions": [],
+ "@list:details": [],
+ "@list:labels": []
 }

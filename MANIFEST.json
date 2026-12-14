@@ -17,22 +17,24 @@
     "shop.S13",
     "shop.S15"
   ],
-  "code_sha256": "24ff5108541b081a57ecf2fd38ae95d4d7e75a4805b5a83d196687be8548933f",
+  "code_sha256": "ad095277e36769828ee8b439f64626b160c313e1018ad4cfad514fa07fe733d2",
   "files": {
     "core/clock.ts": "fa24f388d5034860c8cd7e336828f4abaec09642230f780aad288b39ecd0c005",
+    "core/control.ts": "01dcb075e6bf9efc88305eda83ab5b81e7190675c47fa5b9867aa693344df86c",
     "core/db.ts": "f933738fa9cf60050ef87a33946b6ed8e17e5e46fc5ffdb7a2cbcbe4d20e6974",
-    "core/episode.ts": "872765c0022e1d3081239eabd574eb98431fb26b540da62dcfe16f7d02a68711",
-    "core/grade.ts": "5d617689a94c8a83e26f3b6ca00c8657bffba1cc741f1fe08db87c2d2505920f",
+    "core/episode.ts": "28869b81c42817576e94b64634f20596f88c577d5d46c89d48cc843ff87d20fe",
+    "core/grade.ts": "aff47347cfa9b0ba07f6cef99e565f5e889669bdcfc465bd640df9cbf17955c8",
     "core/i18n.ts": "88ee35fc5e60adb355f0459bae60a417913d4d0ed8c943b0af1a415c78a13ebb",
-    "core/rng.ts": "df8fc6274a970cb5a8ade4f95540d787cde20ed833ca750554a223b2b1245932",
-    "core/task.ts": "6439f06bfcc116ed27f6a835e89688fb26f37c48866d6826b5da8e68b2573724",
-    "sites/shop/logistics.ts": "7db571efb323d8736d3b4bc621324bce05da3c50d30c33f346afb63f229675d3",
+    "core/rng.ts": "d083404757bb96c98bcd101cc10a1b77bd380ec7f508c65fcc4b47dd53f94d0b",
+    "core/task.ts": "6e596fff2d86f8d4320c2bf09bb82fc6f6e0c7117228ecc82d4c40b3f23bbeb8",
+    "core/web.ts": "f1af9bf57a50e445dda2ce94335f3e74d6c2ff5dd59d0eab09653e724fc89798",
+    "sites/shop/logistics.ts": "6d3f0aaa67e1ec49a82aaeda0a4b9693a9fb4305b12652a0a17245b855c5f3f9",
     "sites/shop/schema.sql": "14e954481ba9e21b7a688d98077d7326be989e2f3d65c3000d67d78b26243499",
     "sites/shop/seed.ts": "bec06043ea1402d4671f10d57d6e306a5d72d205ed3bf565d337603592e63102",
-    "sites/shop/server.ts": "f97c549d8f79bc0a36b4a4c52ed24a5449db44996b83cade25d58bb7c8cd01a5",
+    "sites/shop/server.ts": "53bb750c232113578104b4b17fee4c626427c1ff5c7114184ff955ab9a95f6d3",
     "sites/shop/views.ts": "28c038d927bda0a7f6069dbb62f9d1b1b75c3ebc1b69f7e9ae102221c1fd5fba",
     "sites/ui/kit.ts": "c0a7a94ab1652f254c09e065c592c3500fd5ddcdf9c8979ce7a06ce62c570bb2",
-    "tasks/shop/helpers.ts": "013c1b43486de46f3e57332eb838f126b8999affbe5383a56ca3525f191f6063",
-    "tasks/shop/index.ts": "2770a95af13fa106f8505e52e7172cc49310d9859b1dc77bb0327fe006315ab2"
+    "tasks/shop/helpers.ts": "105ab28a0dba4f8ef06791cf00ccc567bd8d28daf2db427743243986e82ae811",
+    "tasks/shop/index.ts": "84cfaab8683e700201e0854c09350fc0c3d924f9b18256ff69b22411307d7453"
   }
 }
