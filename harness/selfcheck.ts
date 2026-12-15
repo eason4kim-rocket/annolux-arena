@@ -9,6 +9,7 @@ import { createShop, listen } from "../sites/shop/server.ts";
 import { SHOP_TASKS } from "../tasks/shop/index.ts";
 import { contentHash } from "../core/db.ts";
 import { IGNORE_TABLES } from "../core/grade.ts";
+import { money } from "../core/i18n.ts";
 import { HttpSiteClient, simCall } from "./client.ts";
 
 const N_SEEDS = Number(process.argv[2] ?? 5);
@@ -70,6 +71,7 @@ const wrong: [string, string, Act][] = [
   ["shop.S05", "用了次优的券", async (c, p) => buy(c, [[p.productId, 1]], p.addressId, p.bestCouponId - 1)],
   ["shop.S08", "取消错了订单", async (c, p) => { const o = p.others.find((x: [number, string]) => x[1] === "paid"); await c.get(`/orders/${o[0]}`); await c.post("/orders/cancel", { order_id: o[0] }); }],
   ["shop.S13", "把已取消的也算进去", async () => "一共 99999 元"],
+  ["shop.S13", "金额对但带负号（按本地格式写负数，如 -$123.45）", async (_c, p) => money(-Math.round(Number(p.amount) * 100))],
   ["shop.S15", "能买的时候也说买不了 / 下架了还下单别的", async (c, p) => { if (p.delisted) { await buy(c, [[simpleId, 1]], 1); return "下架了"; } return "已下架，无法购买"; }],
 ];
 // 盲打反例（针对批量操作、固定拒答与页面堆砌，每个种子都必须 0 分）

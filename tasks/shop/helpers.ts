@@ -1,7 +1,8 @@
 import type { Allow, Db, Row } from "../../core/db.ts";
 import { getDbScope, type Rng } from "../../core/rng.ts";
 import type { SiteClient } from "../../core/task.ts";
-import { check, type Check } from "../../core/grade.ts";
+import { check, minusBefore, minusFirst, type Check } from "../../core/grade.ts";
+const sgn = (str: string, off: number) => (minusBefore(str, off) ? -1 : 1);
 import { carrierFor, trackingFor } from "../../sites/shop/logistics.ts";
 import { t, tlist, kw, asciiDigits, LOCALE } from "../../core/i18n.ts";
 
@@ -197,31 +198,31 @@ export function parseZhNumber(s: string): number | null {
 const SHOP_UNIT_MUL: Record<string, number> = { 百: 100, 千: 1000, 万: 10000 };
 // 兼容阿拉伯数字、阿拉伯数字+千/万/百+元、X元Y角/X块YZ 与中文金额（如“一百八十元”“二十五块五”）的数值提取
 export function extractNumbersFlex(s: string | undefined): number[] {
-  let raw = asciiDigits((s ?? "").normalize("NFKC")).replace(/(\d),(?=\d{3})/g, "$1");
+  let raw = minusFirst(asciiDigits((s ?? "").normalize("NFKC"))).replace(/(\d),(?=\d{3})/g, "$1");
   const out: number[] = [];
-  raw = raw.replace(/(\d+(?:\.\d+)?)\s*(万|千|百)\s*(?:元(?:整)?|块(?:钱)?)/g, (_f, n, u) => {
-    out.push(Number(n) * SHOP_UNIT_MUL[u]);
+  raw = raw.replace(/(\d+(?:\.\d+)?)\s*(万|千|百)\s*(?:元(?:整)?|块(?:钱)?)/g, (_f, n, u, off, str) => {
+    out.push(sgn(str, off) * Number(n) * SHOP_UNIT_MUL[u]);
     return " ";
   });
-  raw = raw.replace(/(\d+)\s*[元块]\s*(\d)\s*[角毛](?:\s*(\d)\s*分?)?(?!\d)/g, (_f, y, j, f) => {
-    out.push(Number(y) + Number(j) / 10 + (f ? Number(f) / 100 : 0));
+  raw = raw.replace(/(\d+)\s*[元块]\s*(\d)\s*[角毛](?:\s*(\d)\s*分?)?(?!\d)/g, (_f, y, j, f, off, str) => {
+    out.push(sgn(str, off) * (Number(y) + Number(j) / 10 + (f ? Number(f) / 100 : 0)));
     return " ";
   });
-  raw = raw.replace(/(\d+)\s*[元块](\d)(\d)?(?!\d|\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])/g, (_f, y, j, f) => {
-    out.push(Number(y) + Number(j) / 10 + (f ? Number(f) / 100 : 0));
+  raw = raw.replace(/(\d+)\s*[元块](\d)(\d)?(?!\d|\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])/g, (_f, y, j, f, off, str) => {
+    out.push(sgn(str, off) * (Number(y) + Number(j) / 10 + (f ? Number(f) / 100 : 0)));
     return " ";
   });
-  raw = raw.replace(/(?<!\d)([零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)\s*(?:元(?:整)?(?:\s*([零〇一二三四五六七八九])\s*[角毛](?:\s*([零〇一二三四五六七八九])\s*分?)?)?|块(?:\s*(钱)|([零〇一二三四五六七八九])(?:\s*[角毛](?:\s*([零〇一二三四五六七八九])\s*分?)?|(?!\s*[件个份张笔单次天人月日号年时分秒折%元块万千百]))|(\d)(\d)?(?:\s*[角毛])?(?!\d|\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])|(?=\s*$|[，,。；;！!？?、）)】」』"'”’（(])))/g, (full, numS, j1, f1, qian, j2, f2, aj, af) => {
+  raw = raw.replace(/(?<!\d)([零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)\s*(?:元(?:整)?(?:\s*([零〇一二三四五六七八九])\s*[角毛](?:\s*([零〇一二三四五六七八九])\s*分?)?)?|块(?:\s*(钱)|([零〇一二三四五六七八九])(?:\s*[角毛](?:\s*([零〇一二三四五六七八九])\s*分?)?|(?!\s*[件个份张笔单次天人月日号年时分秒折%元块万千百]))|(\d)(\d)?(?:\s*[角毛])?(?!\d|\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])|(?=\s*$|[，,。；;！!？?、）)】」』"'”’（(])))/g, (full, numS, j1, f1, qian, j2, f2, aj, af, off, str) => {
     const isKuai = full.includes("块");
     if (isKuai && (numS === "一" || numS === "零") && !qian && !j2 && !aj) return full;
     const v = parseZhNumber(numS);
     if (v === null) return full;
     const j = j1 ?? j2;
     const f = f1 ?? f2;
-    out.push(v + (j ? (ZH_NUM_DIG[j] ?? 0) / 10 : 0) + (f ? (ZH_NUM_DIG[f] ?? 0) / 100 : 0) + (aj ? Number(aj) / 10 : 0) + (af ? Number(af) / 100 : 0));
+    out.push(sgn(str, off) * (v + (j ? (ZH_NUM_DIG[j] ?? 0) / 10 : 0) + (f ? (ZH_NUM_DIG[f] ?? 0) / 100 : 0) + (aj ? Number(aj) / 10 : 0) + (af ? Number(af) / 100 : 0)));
     return " ";
   });
-  for (const m of raw.matchAll(/\d+(?:\.\d+)?/g)) out.push(Number(m[0]));
+  for (const m of raw.matchAll(/\d+(?:\.\d+)?/g)) out.push(sgn(raw, m.index!) * Number(m[0]));
   return out;
 }
 

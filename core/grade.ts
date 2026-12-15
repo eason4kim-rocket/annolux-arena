@@ -153,9 +153,50 @@ function parseZhCurrencyNum(s: string): number | null {
   return Number.isFinite(n) ? n : null;
 }
 const CURRENCY_UNIT_MUL: Record<string, number> = { 百: 100, 千: 1000, 万: 10000 };
+// 负号规范化（所有金额解析器先过这一步）：负号不能被吞，否则“-$123.45”会被当成 123.45 拿满分。
+// 1) 去掉阿拉伯语里的方向控制符；2) 数学减号 −、➖ 统一成 -；3) “负 123 元”“负一百元”“负 ¥5”里的“负”换成 -；
+// 4) 货币符号前的负号挪到符号后面：-$123.45 / -¥88 / -RMB 88 → $-123.45 / ¥-88 / RMB-88。
+// 负号必须紧贴数字或货币符号：“- 60.40”“- 2026-03-14”（列表符号、商品名和价格之间的分隔线）不算负号。
+// 负号前面（隔着空格也算）紧跟数字、小数点、中文数字、元/块、%、右括号时，是区间（100-200 元）或减法（100 - 5），不当负号。
+const DEDUCTION_MINUS = /((?:满减|立减|直减|减免|优惠券?|优惠|折扣|抵扣|抵用|红包|券|积分抵|配送费减免|discount|coupon|savings?|promo(?:tion)?|voucher|خصم|كوبون|قسيمة)(?:\s*[（(][^）)\n]{0,24}[）)])?\s*[:：]?\s*\(?)-(?=\s*(?:[¥￥$]|RMB|CNY)?\s*\d)/gi;
+const NOT_SIGN_BEFORE = "(?<![\\d.零〇一二两三四五六七八九十百千万元块%)）]\\s*)";
+export function normalizeMinus(s: string): string {
+  return s.normalize("NFKC")
+    .replace(/[\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069]/g, "")
+    .replace(/[\u2212\u2796]/g, "-")
+    // 明细里的扣减行习惯写成负数（“满减：-¥30.00”“Discount: -$5”“خصم: -5 ر.س”），这里的负号表示“减去”，金额本身是正的，不当负数
+    .replace(DEDUCTION_MINUS, "$1")
+    .replace(/负\s*(?=[¥￥$]|(?:RMB|CNY)|\d|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?\s*(?:元|块))/gi, "-")
+    .replace(new RegExp(NOT_SIGN_BEFORE + "-([¥￥$]|(?:RMB|CNY)\\s*)\\s*(?=\\d)", "gi"), "$1-");
+}
+// 给只取绝对值的各站金额解析器用：先 normalizeMinus，再把负号统一放到货币符号前（$-5 → -$5，¥-88 → -¥88），
+// 这样每个匹配只要看紧挨在它前面的字符是不是负号（minusBefore）就能还原符号。
+export function minusFirst(s: string): string {
+  return normalizeMinus(s).replace(/([¥￥$]|(?:RMB|CNY)\s*)\s*-(?=\d)/gi, "-$1");
+}
+// str[offset] 处的金额前面是否带负号：紧挨着 -（中间可隔一个货币符号，如 -$5 里的 5），
+// 且 - 前面不是字母数字、小数点、中文数字、元/块、%、右括号（那是区间或减法，如 100-200 元）
+export function minusBefore(str: string, offset: number): boolean {
+  return /(?:^|[^\w.零〇一二两三四五六七八九十百千万元块%)）])-(?:[¥￥$]|(?:RMB|CNY)\s*)?$/i.test(str.slice(Math.max(0, offset - 12), offset));
+}
+// 计数题用：str 里 index 处、长度 len 的整数是不是干净的件数。前面带负号（-7 件）或是小数的一部分（0.16 件、7.5 件）时返回 NaN，
+// 这样 includes / every 一类的判断都会失败，不会把 -7、0.16 当成 7、16。调用前 str 应先过 normalizeMinus。
+export function cleanCount(str: string, index: number, len: number): number {
+  if (minusBefore(str, index)) return NaN;
+  if (/\d\.$/.test(str.slice(Math.max(0, index - 2), index)) || /^\.\d/.test(str.slice(index + len, index + len + 2))) return NaN;
+  return Number(str.slice(index, index + len));
+}
+// 编号类（运单号、航班号、车次、订单号）：回答里要有完整的这个编号，前后不能紧跟字母数字或“.数字”，
+// 编号中间的空格忽略（LL 1000 495055 也算）。否则 LL1000495055 会被 LL100049505500、XLL1000495055、LL1000495055.07 这类错编号“包含”而判对。大小写、全角不敏感。
+export function hasCode(answer: string | undefined, code: string): boolean {
+  const a = (answer ?? "").normalize("NFKC").toUpperCase();
+  const chars = [...code.normalize("NFKC").toUpperCase().replace(/\s+/g, "")].map((ch) => ch.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (!chars.length) return false;
+  return new RegExp(`(?<![A-Z0-9])${chars.join("\\s*")}(?![A-Z0-9]|\\.\\d)`).test(a);
+}
 // 回答里出现的所有金额（规则同上），按出现顺序。ignore 用来剔除回答里复述的指令数字，例如“超过 93 元”的阈值
 export function answerAmounts(s: string | undefined): string[] {
-  const t = asciiDigits((s ?? "").normalize("NFKC")).replace(/(\d),(?=\d{3})/g, "$1");
+  const t = normalizeMinus(asciiDigits((s ?? "").normalize("NFKC"))).replace(/(\d),(?=\d{3})/g, "$1");
   // 也认 ￥/RMB/CNY、块/块钱、X元Y角/X块YZ、阿拉伯数字+千/万/百+元、区间金额、中文金额（避开“一块”表一起和“两块蛋糕”等量词），以及 $12.30、12.30 ر.س / ريال / SAR
   const moneyHits: [number, string][] = [];
   const noMeasure = "(?!\\d|\\s*[件个份张笔单次天人月日号年时分秒折%元块万千百])";
@@ -167,7 +208,7 @@ export function answerAmounts(s: string | undefined): string[] {
     + "|(?<ejY>(?<![\\d.元块])-?\\d+)\\s*[元块]\\s*(?<ejJ>\\d)\\s*[角毛](?:\\s*(?<ejF>\\d)\\s*分?)?(?!\\d)"
     + "|(?<ijY>(?<![\\d.元块])-?\\d+)\\s*[元块](?<ijJ>\\d)(?<ijF>\\d)?" + noMeasure
     + "|(?<suf>(?<![\\d.元块])-?\\d+(?:\\.\\d+)?)\\s*(?:元(?:整)?|块(?:钱)?|ر\\.س|ريال|SAR|USD|dollars?)"
-    + "|(?<!\\d)(?<zhN>[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)\\s*(?:元(?:整)?(?:\\s*(?<zhYJ>[零〇一二三四五六七八九])\\s*[角毛](?:\\s*(?<zhYF>[零〇一二三四五六七八九])\\s*分?)?)?|块(?:\\s*(?<zhQ>钱)|(?<zhKJ>[零〇一二三四五六七八九])(?:\\s*[角毛](?:\\s*(?<zhKF>[零〇一二三四五六七八九])\\s*分?)?|(?!\\s*[件个份张笔单次天人月日号年时分秒折%元块万千百]))|(?<zhAJ>\\d)(?<zhAF>\\d)?(?:\\s*[角毛])?" + noMeasure + "|(?=\\s*$|[，,。；;！!？?、）)】」』\"'”’（(])))",
+    + "|(?:(?<![\\d.零〇一二两三四五六七八九十百千万元块%)）])(?<zhS>-))?(?<!\\d)(?<zhN>[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)\\s*(?:元(?:整)?(?:\\s*(?<zhYJ>[零〇一二三四五六七八九])\\s*[角毛](?:\\s*(?<zhYF>[零〇一二三四五六七八九])\\s*分?)?)?|块(?:\\s*(?<zhQ>钱)|(?<zhKJ>[零〇一二三四五六七八九])(?:\\s*[角毛](?:\\s*(?<zhKF>[零〇一二三四五六七八九])\\s*分?)?|(?!\\s*[件个份张笔单次天人月日号年时分秒折%元块万千百]))|(?<zhAJ>\\d)(?<zhAF>\\d)?(?:\\s*[角毛])?" + noMeasure + "|(?=\\s*$|[，,。；;！!？?、）)】」』\"'”’（(])))",
     "gi",
   );
   for (const m of t.matchAll(re)) {
@@ -209,7 +250,7 @@ export function answerAmounts(s: string | undefined): string[] {
         + (fen ? (ZH_DIG[fen] ?? 0) / 100 : 0)
         + (g.zhAJ ? Number(g.zhAJ) / 10 : 0)
         + (g.zhAF ? Number(g.zhAF) / 100 : 0);
-      moneyHits.push([idx, (v + extra).toFixed(2)]);
+      moneyHits.push([idx, ((g.zhS ? -1 : 1) * (v + extra)).toFixed(2)]);
     }
   }
   if (moneyHits.length) return moneyHits.sort((a, b) => a[0] - b[0]).map((x) => x[1]);
