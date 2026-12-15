@@ -142,6 +142,7 @@ export class EpisodeManager {
     if (!ep.taskId) throw new Error("自由浏览模式没有判分");
     if (ep.graded) throw new EpisodeLockedError();
     ep.graded = true;
+    if (answer != null && typeof answer !== "string") answer = undefined; // 非字符串答案当作没回答，不让判分函数抛异常
     const task = this.tasks.get(ep.taskId)!;
     const initial = openDb(join(ep.dir, "initial.db"), true);
     try {

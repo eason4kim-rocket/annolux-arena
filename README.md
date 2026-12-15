@@ -40,6 +40,8 @@ Set `ANNOLUX_LOCALE=en-US` or `ar-SA` before `seed`, `selfcheck` or `dev` for th
 
 Each step the model sees the page as text with numbered elements and replies with one JSON action: `click`, `type`, `select`, `goto` or `answer`.
 
+Question tasks (S13, and S15 when the item can't be bought) are graded only on a structured last line of the `answer` text, e.g. `FINAL ANSWER: {"amount": 123.45}`. The keys are given in each task's instruction. The line must be the last non-empty line, the JSON is parsed strictly (no duplicate keys, amounts as numbers with at most two decimals), and answers without it score 0.
+
 ```bash
 node --no-warnings harness/run_agent.ts --base http://localhost:11434/v1 --model <model> --tasks all --seeds 3
 ```

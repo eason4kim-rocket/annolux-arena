@@ -1,7 +1,7 @@
 import type { Allow, Db, Row } from "../../core/db.ts";
 import { getDbScope, type Rng } from "../../core/rng.ts";
 import type { SiteClient } from "../../core/task.ts";
-import { check, minusBefore, minusFirst, type Check } from "../../core/grade.ts";
+import { check, minusBefore, minusFirst, answerChecks, type Check, type FieldRule } from "../../core/grade.ts";
 const sgn = (str: string, off: number) => (minusBefore(str, off) ? -1 : 1);
 import { carrierFor, trackingFor } from "../../sites/shop/logistics.ts";
 import { t, tlist, kw, asciiDigits, LOCALE } from "../../core/i18n.ts";
@@ -321,3 +321,50 @@ export function insertExtraAddresses(db: Db, rng: Rng): { id: number; label: str
     return { id, label };
   });
 }
+
+// 购物车逐行快照（含行 id 和加入价），用来判“购物车原样没动”；withSelected=false 时不比较勾选状态
+export const cartExact = (db: Db, withSelected = true) => JSON.stringify(all(db, `SELECT id, product_id, variant_id, qty, added_price_cents${withSelected ? ", selected" : ""} FROM cart_items WHERE user_id=1 ORDER BY id`));
+
+// ---------------- 结构化最终答案：指令里的格式说明 + 判分规则 ----------------
+// 键名一律英文；取值说明按地区翻译。说明里的占位符（<…>）不是合法 JSON，直接复述指令拿不到分。
+export const FINAL_LABEL = t("最终答案");
+export const ANS = {
+  amount: t("<金额，数字，最多两位小数>"),
+  int: t("<整数>"),
+  title: t("<商品名称，和页面上完全一致>"),
+  shop: t("<店铺名称，和页面上完全一致>"),
+  carrier: t("<快递公司名称，和页面上完全一致>"),
+  tracking: t("<运单号，和页面上完全一致>"),
+  size: t("<尺码，和页面上完全一致>"),
+  color: t("<颜色，和页面上完全一致>"),
+  date: t("<日期，格式 YYYY-MM-DD>"),
+  stock: t("<剩余库存件数，整数>"),
+  count: t("<件数，整数>"),
+  orders: t("<订单笔数，整数>"),
+  reasonStock: t("<原因：\"delisted\"（已下架）、\"out_of_stock\"（无货）或 \"other\"（其他）>"),
+  asType: t("<售后类型：\"refund\"（仅退款）、\"return\"（退货退款）或 \"exchange\"（换货）>"),
+  asStatus: t("<售后状态：\"pending\"（处理中）、\"closed\"（已关闭）或 \"other\"（其他）>"),
+  reasonOrder: t("<原因：\"shipped\"（已发货）、\"completed\"（已完成）、\"cancelled\"（已取消）或 \"other\"（其他）>"),
+  reasonReview: t("<原因：\"not_received\"（还没确认收货）、\"already_reviewed\"（已经评价过）或 \"other\"（其他）>"),
+  reasonCoupon: t("<原因：\"expired\"（券已过期）、\"not_met\"（没到使用门槛）或 \"other\"（其他）>"),
+};
+const fmtAnswer = (fields: [string, string][]) => "{" + fields.map(([k, v]) => `"${k}": ${v}`).join(", ") + "}";
+// 一定要写答案行的题（纯查询）
+export const answerAlways = (fields: [string, string][]) => t("回答时，最后单独一行写：{0}：{1}", FINAL_LABEL, fmtAnswer(fields));
+// 只有“没办成”的分支才看答案行的题（办成了只看终态）
+export const answerIfStop = (fields: [string, string][]) => t("如果没有办成，回答时最后单独一行写：{0}：{1}", FINAL_LABEL, fmtAnswer(fields));
+// 条件写在前面的版本，cond 是已经本地化的条件短句（如“如果这笔订单已发货”）
+export const answerWhen = (cond: string, fields: [string, string][]) => t("{0}，回答时最后单独一行写：{1}：{2}", cond, FINAL_LABEL, fmtAnswer(fields));
+// 判分规则的简写
+export const R = {
+  amount: (cents: number): FieldRule => ({ kind: "amount", cents }),
+  int: (value: number): FieldRule => ({ kind: "int", value }),
+  bool: (value: boolean): FieldRule => ({ kind: "bool", value }),
+  text: (...accept: string[]): FieldRule => ({ kind: "text", accept }),
+};
+// 快递公司：中文版允许去掉“快递/速运/快运/物流”后缀的简称
+export const carrierAccept = (c: string): string[] => [c, ...(LOCALE === "zh-CN" ? [c.replace(/(?:快递|速运|快运|物流)$/, "")].filter((x) => x.length >= 2) : [])];
+export { answerChecks };
+// oracle 的标准答案行
+export const finalLine = (o: Record<string, unknown>) => `${FINAL_LABEL}: ${JSON.stringify(o)}`;
+export const cents = (c: number) => Number((c / 100).toFixed(2)); // 分 → JSON 里的金额数字

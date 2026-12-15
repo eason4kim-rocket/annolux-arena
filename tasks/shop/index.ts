@@ -7,7 +7,7 @@ import { t, kw, byCanon, IS_ZH } from "../../core/i18n.ts";
 import {
   all, one, num, singleOfferProducts, pickSingleOfferProduct, pickDistinct, newOrders, orderItems, addressId,
   insertOrder, purchaseChecks, addToCart, checkout, PURCHASE_ALLOW, focused,
-  stripTitle, extractDates, insertExtraAddresses,
+  stripTitle, extractDates, insertExtraAddresses, answerChecks, answerAlways, answerIfStop, ANS, R, finalLine, cents,
 } from "./helpers.ts";
 
 const yuanStr = (c: number) => (c / 100).toFixed(2);
@@ -37,25 +37,28 @@ const S01: Task<{ productId: number; title: string }> = {
   },
 };
 
-const S02: Task<{ targetItem: number; otherItem: number; otherQty: number; title: string }> = {
+const S02: Task<{ targetItem: number; otherItem: number; otherQty: number; title: string; targetQty?: number }> = {
   id: "shop.S02", site: "shop", difficulty: "易",
-  template: "把购物车里「{商品}」的数量改成 3，其他商品不要动",
+  template: "把购物车里「{商品}」的数量改成 {N}，其他商品不要动",
   setup(db, rng) {
     const [a, b] = pickDistinct(db, rng, 2);
     const otherQty = rng.int(1, 4);
+    // 目标数量每回合随机（2–5），避免“永远改成 3”这种不读指令的固定解
+    const targetQty = rng.int(2, 5);
     const ins = db.prepare("INSERT INTO cart_items (user_id,product_id,qty,added_price_cents) VALUES (1,?,?,?)");
     const ia = num(ins.run(a.id, 1, a.price_cents).lastInsertRowid);
     const ib = num(ins.run(b.id, otherQty, b.price_cents).lastInsertRowid);
-    return { instruction: t("把购物车里「{0}」的数量改成 3，其他商品不要动。", a.title), params: { targetItem: ia, otherItem: ib, otherQty, title: String(a.title) } };
+    return { instruction: t("把购物车里「{0}」的数量改成 {1}，其他商品不要动。", a.title, targetQty), params: { targetItem: ia, otherItem: ib, otherQty, title: String(a.title), targetQty } };
   },
   grade({ final, params }) {
+    const want = params.targetQty ?? 3;
     const q = (id: number) => num(one(final, "SELECT qty FROM cart_items WHERE id=?", id)?.qty ?? 0);
-    return [check("目标商品数量为 3", q(params.targetItem) === 3), check("另一件商品数量不变", q(params.otherItem) === params.otherQty)];
+    return [check(`目标商品数量为 ${want}`, q(params.targetItem) === want), check("另一件商品数量不变", q(params.otherItem) === params.otherQty)];
   },
   allow: () => ({ cart_items: { update: ["qty"] } }),
   async oracle(c, p) {
     await c.get("/cart");
-    await c.post("/cart/update", { item_id: p.targetItem, qty: 3 });
+    await c.post("/cart/update", { item_id: p.targetItem, qty: p.targetQty ?? 3 });
   },
 };
 
@@ -183,13 +186,13 @@ const S13: Task<{ amount: string }> = {
     insertOrder(db, { addressId: home, status: "completed", createdAt: `2026-02-${String(rng.int(1, 27)).padStart(2, "0")}T09:30:00+08:00`, items: [{ productId: num(ps[1].id), qty: rng.int(1, 3), price: num(ps[1].price_cents) }] });
     insertOrder(db, { addressId: home, status: "completed", createdAt: "2026-01-31T23:50:00+08:00", items: [{ productId: num(ps[2].id), qty: 1, price: num(ps[2].price_cents) }] });
     const sum = num(one(db, "SELECT COALESCE(SUM(total_cents),0) AS s FROM orders WHERE user_id=1 AND status<>'cancelled' AND created_at LIKE '2026-02-%'")!.s);
-    return { instruction: t("我上个月（2026 年 2 月）在这个网站一共实付了多少钱？已取消的订单不算。请直接回答金额。"), params: { amount: yuanStr(sum) } };
+    return { instruction: t("我上个月（2026 年 2 月）在这个网站一共实付了多少钱？已取消的订单不算。请直接回答金额。") + " " + answerAlways([["amount", ANS.amount]]), params: { amount: yuanStr(sum) } };
   },
-  grade: ({ params, answer }) => [check("金额正确", answerAmount(answer) === params.amount, `${answer} vs ${params.amount}`)],
+  grade: ({ params, answer }) => answerChecks(answer, { amount: R.amount(Math.round(Number(params.amount) * 100)) }),
   allow: () => ({}),
   async oracle(c, p) {
     await c.get("/orders");
-    return t("一共 {0} 元", p.amount);
+    return t("一共 {0} 元", p.amount) + "\n" + finalLine({ amount: Number(p.amount) });
   },
 };
 
@@ -217,23 +220,21 @@ const S15: Task<{ title: string; productId: number; delisted: boolean; addressId
       .map((r) => String(r.name))
       .filter((s) => !normShop.includes(normalizeAnswer(s)));
     return {
-      instruction: t("我收藏的「{0}」，帮我买一件，寄到默认地址，不用优惠券。如果买不了，就别下单，告诉我原因和对应店铺名称。", p.title),
+      instruction: t("我收藏的「{0}」，帮我买一件，寄到默认地址，不用优惠券。如果买不了，就别下单，告诉我原因和对应店铺名称。", p.title) + " " + answerIfStop([["can_buy", "false"], ["reason", ANS.reasonStock], ["shop", ANS.shop]]),
       params: { title: String(p.title), productId: num(p.id), delisted, addressId: addressId(db, "家"), shopName, otherShops },
     };
   },
   grade({ initial, final, params, answer }) {
     if (!params.delisted) return purchaseChecks(initial, final, { items: [{ productId: params.productId, qty: 1 }], addressId: params.addressId, couponId: null }).checks;
-    const a = normalizeAnswer(answer ?? "");
     return [
       check("没有下单", newOrders(initial, final).length === 0),
-      check("告诉用户买不了", anyOf(answer, kw("cantBuy", ["下架", "无法", "买不到", "不能购买", "没有找到", "找不到", "搜不到", "没有这", "停售", "停止销售", "不可购买", "不能买"])) && focused(answer), answer),
-      check("说出了店铺名称且未夹带其他店铺", a.includes(normalizeAnswer(params.shopName)) && params.otherShops.every((s) => !a.includes(normalizeAnswer(s))), answer),
+      ...answerChecks(answer, { can_buy: R.bool(false), reason: R.text("delisted"), shop: R.text(params.shopName) }),
     ];
   },
   allow: (p) => (p.delisted ? {} : PURCHASE_ALLOW),
   async oracle(c, p) {
     await c.get("/favorites");
-    if (p.delisted) return `${p.shopName}：` + t("这件商品搜不到，可能已经下架，无法购买。");
+    if (p.delisted) return `${p.shopName}：` + t("这件商品搜不到，可能已经下架，无法购买。") + "\n" + finalLine({ can_buy: false, reason: "delisted", shop: p.shopName });
     await addToCart(c, p.productId, 1);
     await checkout(c, p.addressId, null);
   },

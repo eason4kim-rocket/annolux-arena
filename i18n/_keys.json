@@ -276,6 +276,10 @@
   "sites/shop/server.ts"
  ],
  [
+  "请从页面上操作",
+  "sites/shop/server.ts"
+ ],
+ [
   "商品不存在或已下架",
   "sites/shop/server.ts"
  ],
@@ -1028,10 +1032,6 @@
   "sites/shop/server.ts"
  ],
  [
-  "请从页面上操作",
-  "sites/shop/server.ts"
- ],
- [
   "出错了",
   "sites/shop/server.ts"
  ],
@@ -1080,7 +1080,7 @@
   "tasks/shop/index.ts"
  ],
  [
-  "把购物车里「{0}」的数量改成 3，其他商品不要动。",
+  "把购物车里「{0}」的数量改成 {1}，其他商品不要动。",
   "tasks/shop/index.ts"
  ],
  [
@@ -1120,7 +1120,7 @@
   "tasks/shop/index.ts"
  ],
  [
-  "买一件「{0}」，寄到默认地址，不用优惠券。如果买不了，就别下单，告诉我原因。",
+  "我收藏的「{0}」，帮我买一件，寄到默认地址，不用优惠券。如果买不了，就别下单，告诉我原因和对应店铺名称。",
   "tasks/shop/index.ts"
  ],
  [
@@ -1128,8 +1128,112 @@
   "tasks/shop/index.ts"
  ],
  [
-  "@kw:cantBuy",
-  "tasks/shop/index.ts"
+  "最终答案",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<金额，数字，最多两位小数>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<整数>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<商品名称，和页面上完全一致>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<店铺名称，和页面上完全一致>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<快递公司名称，和页面上完全一致>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<运单号，和页面上完全一致>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<尺码，和页面上完全一致>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<颜色，和页面上完全一致>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<日期，格式 YYYY-MM-DD>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<剩余库存件数，整数>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<件数，整数>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<订单笔数，整数>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<原因：\"delisted\"（已下架）、\"out_of_stock\"（无货）或 \"other\"（其他）>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<售后类型：\"refund\"（仅退款）、\"return\"（退货退款）或 \"exchange\"（换货）>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<售后状态：\"pending\"（处理中）、\"closed\"（已关闭）或 \"other\"（其他）>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<原因：\"shipped\"（已发货）、\"completed\"（已完成）、\"cancelled\"（已取消）或 \"other\"（其他）>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<原因：\"not_received\"（还没确认收货）、\"already_reviewed\"（已经评价过）或 \"other\"（其他）>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "<原因：\"expired\"（券已过期）、\"not_met\"（没到使用门槛）或 \"other\"（其他）>",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "回答时，最后单独一行写：{0}：{1}",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "如果没有办成，回答时最后单独一行写：{0}：{1}",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "{0}，回答时最后单独一行写：{1}：{2}",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "@list:names",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "@list:regions",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "@list:details",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "@list:labels",
+  "tasks/shop/helpers.ts"
+ ],
+ [
+  "问题类任务：答案文字的最后要单独写一行“最终答案：{JSON}”，键名和取值格式照任务要求写（键名一律用英文，JSON 必须合法，整条回答里只能有这一行）；没有这一行的回答按答错处理。",
+  "harness/agent_prompt.ts"
  ],
  [
   "请输出下一步动作（一个 JSON）。",

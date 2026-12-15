@@ -257,3 +257,122 @@ export function answerAmounts(s: string | undefined): string[] {
   const nums = t.match(/(?<![\d.元块])-?\d+(?:\.\d+)?/g) ?? [];
   return nums.map((n) => Number(n).toFixed(2));
 }
+
+// ---------------- 结构化最终答案 ----------------
+// 查询类 / 陷阱类题的答案不再用正则从自由文本里抠：回答的最后一个非空行写
+//   最终答案：{"amount": 123.45}   /   FINAL ANSWER: {...}   /   الإجابة النهائية: {...}
+// 规则（都是为了不让错答、对冲、改口拿分）：
+//   - 三种前缀在任何地区都认；只在识别前缀时做 NFKC 和去方向符号，冒号全角半角都行，前缀两边可以有 ** _ ` 这类 Markdown 包裹。
+//   - 答案行必须是最后一个非空行；前面任何一行再出现“前缀 + 冒号 + 花括号”都判无效（防两行对冲、防先答后改口）。
+//   - 花括号部分按原文严格解析（不做 NFKC，全角括号、上标数字都不算）：只允许一层对象，值只能是字符串、数字、true/false，
+//     键不能重复；数字保留原文，金额和整数按原文判，不经过浮点。
+const PREFIX = String.raw`(?:最终答案|FINAL\s+ANSWER|الإجابة\s+النهائية)`;
+const prefixNorm = (s: string) => s.normalize("NFKC").replace(/[‎‏؜‪-‮⁦-⁩﻿]/g, "");
+const PREFIX_ONLY = new RegExp(String.raw`^[*_\x60\s]*${PREFIX}[*_\s]*:[*_\x60\s]*$`, "iu");
+// 前文里“前缀 + 冒号 + 花括号”才算另一行答案（“以下是最终答案：”这种引导语不算）
+const PREFIX_ANY = new RegExp(String.raw`${PREFIX}[*_\s]*:[*_\x60\s]*[{｛]`, "iu");
+
+export type AnswerValue = string | number | boolean;
+type Parsed = { values: Record<string, AnswerValue>; raws: Record<string, string> };
+
+// 只认一层的 JSON 对象：{"k": "str" | 数字 | true | false, ...}。不合规就返回 null。
+function parseFlatObject(src: string): Parsed | null {
+  let i = 0;
+  const ws = () => { while (i < src.length && " \t\r\n".includes(src[i])) i++; };
+  const str = (): string | null => {
+    const m = /^"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/.exec(src.slice(i));
+    if (!m) return null;
+    i += m[0].length;
+    return JSON.parse(m[0]) as string;
+  };
+  const values: Record<string, AnswerValue> = Object.create(null);
+  const raws: Record<string, string> = Object.create(null);
+  ws();
+  if (src[i++] !== "{") return null;
+  ws();
+  if (src[i] === "}") { i++; ws(); return i === src.length ? { values, raws } : null; }
+  for (;;) {
+    ws();
+    const k = str();
+    if (k === null || Object.hasOwn(values, k)) return null; // 重复键不认
+    ws();
+    if (src[i++] !== ":") return null;
+    ws();
+    let v: AnswerValue, raw: string;
+    if (src[i] === '"') { const sv = str(); if (sv === null) return null; v = sv; raw = sv; }
+    else {
+      const m = /^(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false)/.exec(src.slice(i));
+      if (!m) return null;
+      i += m[0].length; raw = m[0];
+      v = raw === "true" ? true : raw === "false" ? false : Number(raw);
+    }
+    values[k] = v; raws[k] = raw;
+    ws();
+    if (src[i] === ",") { i++; continue; }
+    if (src[i] === "}") { i++; break; }
+    return null;
+  }
+  ws();
+  return i === src.length ? { values, raws } : null;
+}
+
+function parseFinal(answer: unknown): Parsed | null {
+  if (typeof answer !== "string") return null;
+  const lines = answer.split(/\r?\n/);
+  let last = lines.length - 1;
+  while (last >= 0 && lines[last].trim() === "") last--;
+  if (last < 0) return null;
+  for (let j = 0; j < last; j++) if (PREFIX_ANY.test(prefixNorm(lines[j]))) return null;
+  const line = lines[last];
+  const a = line.indexOf("{"), b = line.lastIndexOf("}");
+  if (a < 0 || b < a) return null;
+  if (!PREFIX_ONLY.test(prefixNorm(line.slice(0, a)))) return null;
+  if (!/^[*_\x60\s]*$/.test(line.slice(b + 1))) return null;
+  return parseFlatObject(line.slice(a, b + 1));
+}
+
+export function finalAnswer(answer: string | undefined): Record<string, AnswerValue> | null {
+  const p = parseFinal(answer);
+  return p ? { ...p.values } : null;
+}
+
+// 每个键的期望值。amount 单位为分；text 取“去首尾空白 + 小写”后精确相等（accept 里任一个即可）。
+export type FieldRule =
+  | { kind: "amount"; cents: number }
+  | { kind: "int"; value: number }
+  | { kind: "bool"; value: boolean }
+  | { kind: "text"; accept: string[] };
+const fold = (s: string) => s.trim().replace(/\s+/g, " ").toLowerCase();
+const AMOUNT_RAW = /^(0|[1-9]\d*)(?:\.(\d{1,2}))?$/;
+const INT_RAW = /^(0|[1-9]\d*)$/;
+
+// raw 是数字在 JSON 里的原文；给了 raw 就按原文判（不经过浮点），没给就按值判（只用于单元测试）
+export function fieldOk(v: unknown, rule: FieldRule, raw?: string): boolean {
+  switch (rule.kind) {
+    case "amount": { // 必须是 JSON 数字（字符串不行），最多两位小数，不能写指数、负数
+      if (typeof v !== "number" || !Number.isFinite(v)) return false;
+      const r = raw ?? String(v);
+      const m = AMOUNT_RAW.exec(r);
+      if (!m) return false;
+      return Number(m[1]) * 100 + Number((m[2] ?? "").padEnd(2, "0")) === rule.cents;
+    }
+    case "int": // 必须是非负整数（小数、负数、字符串、指数写法都不行）
+      return typeof v === "number" && INT_RAW.test(raw ?? String(v)) && v === rule.value;
+    case "bool":
+      return v === rule.value;
+    case "text":
+      return typeof v === "string" && rule.accept.some((a) => fold(a) === fold(v));
+  }
+}
+
+// 把结构化答案变成一组检查：先查“最后一行是答案行、键恰好是这几个”（只作门槛，不计分项分），再逐键比对。
+// 解析失败时所有键的检查都不通过（终态检查由各题自己照旧做）。
+export function answerChecks(answer: string | undefined, rules: Record<string, FieldRule>): Check[] {
+  const got = parseFinal(answer);
+  const want = Object.keys(rules);
+  const keysOk = got !== null && Object.keys(got.values).length === want.length && want.every((k) => Object.hasOwn(got.values, k));
+  return [
+    check("最终答案行格式正确（最后一行、合法 JSON、键齐全无多余）", keysOk, got === null ? answer : Object.keys(got.values).join(","), 0),
+    ...want.map((k) => check(`最终答案「${k}」正确`, got !== null && keysOk && fieldOk(got.values[k], rules[k], got.raws[k]), got === null ? undefined : got.raws[k])),
+  ];
+}

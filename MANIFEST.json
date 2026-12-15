@@ -1,6 +1,6 @@
 {
   "sim_now": "2026-03-15T10:00:00+08:00",
-  "node": "v22.22.0",
+  "node": "v22.23.5",
   "shop_template_content_sha256": "613aa5d6d924eb07703b655cadb030f9ffec4fad90e6fbdaa8e1457fb3830da0",
   "template_content_sha256": {
     "shop.ar-SA.template.db": "389c48c30488e733dc3dcf2890bece0deac45740ed177b5cfc14237caff15118",
@@ -17,13 +17,13 @@
     "shop.S13",
     "shop.S15"
   ],
-  "code_sha256": "8791170236342e8c2ee595a29138676af4354da160255e5bf4c1038fed05f540",
+  "code_sha256": "d51325b91d14b7b81df0bc671325aeffa7fb1c224ab9d73cddf8a82778f568f2",
   "files": {
     "core/clock.ts": "fa24f388d5034860c8cd7e336828f4abaec09642230f780aad288b39ecd0c005",
     "core/control.ts": "01dcb075e6bf9efc88305eda83ab5b81e7190675c47fa5b9867aa693344df86c",
     "core/db.ts": "f933738fa9cf60050ef87a33946b6ed8e17e5e46fc5ffdb7a2cbcbe4d20e6974",
-    "core/episode.ts": "28869b81c42817576e94b64634f20596f88c577d5d46c89d48cc843ff87d20fe",
-    "core/grade.ts": "cf70dbaec7f040c5b043fc24037b9096d4c96df11c41e3dc836a33fc15d756ad",
+    "core/episode.ts": "a13ef6830724449384cf3d25165d8069733f8df560cd241650fef2f937fee672",
+    "core/grade.ts": "c0aad0e199bfc4a8aeff449530a9c615b77b74d51bd8b32ef8ba45cd4aef7d72",
     "core/i18n.ts": "88ee35fc5e60adb355f0459bae60a417913d4d0ed8c943b0af1a415c78a13ebb",
     "core/rng.ts": "d083404757bb96c98bcd101cc10a1b77bd380ec7f508c65fcc4b47dd53f94d0b",
     "core/task.ts": "6e596fff2d86f8d4320c2bf09bb82fc6f6e0c7117228ecc82d4c40b3f23bbeb8",
@@ -34,7 +34,7 @@
     "sites/shop/server.ts": "53bb750c232113578104b4b17fee4c626427c1ff5c7114184ff955ab9a95f6d3",
     "sites/shop/views.ts": "28c038d927bda0a7f6069dbb62f9d1b1b75c3ebc1b69f7e9ae102221c1fd5fba",
     "sites/ui/kit.ts": "c0a7a94ab1652f254c09e065c592c3500fd5ddcdf9c8979ce7a06ce62c570bb2",
-    "tasks/shop/helpers.ts": "105ab28a0dba4f8ef06791cf00ccc567bd8d28daf2db427743243986e82ae811",
-    "tasks/shop/index.ts": "84cfaab8683e700201e0854c09350fc0c3d924f9b18256ff69b22411307d7453"
+    "tasks/shop/helpers.ts": "19cb7e066905493c36a2aa08641a0e11ece6dcd65ef4a9c5786d51cf4379cf5c",
+    "tasks/shop/index.ts": "76a829aa1d9e5ee413a8a6cc5219578d3162bacf387da0a10ceaa3238e074185"
   }
 }

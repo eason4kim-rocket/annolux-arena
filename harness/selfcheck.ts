@@ -11,6 +11,8 @@ import { contentHash } from "../core/db.ts";
 import { IGNORE_TABLES } from "../core/grade.ts";
 import { money } from "../core/i18n.ts";
 import { HttpSiteClient, simCall } from "./client.ts";
+import { parseAction } from "./agent_prompt.ts";
+import { finalLine } from "../tasks/shop/helpers.ts";
 
 const N_SEEDS = Number(process.argv[2] ?? 5);
 // REALISM=login,popup,slow 时在真实感开关打开的情况下自检（oracle 要能处理登录打断）
@@ -31,7 +33,10 @@ for (const task of SHOP_TASKS.filter((t) => !ONLY || ONLY.includes(t.id))) {
     const r1 = await simCall(sim, "/reset", { task: task.id, seed, realism: REALISM });
     const html1 = await (await fetch(site + "/cart")).text();
     const ans1 = await task.oracle(new HttpSiteClient(site), shop.episodes.current!.params);
-    const g1 = await simCall(sim, "/grade", { answer: ans1 ?? undefined });
+    // 端到端：oracle 的回答先按智能体的真实输出方式包成 answer 动作（前面带思考、包在代码块里），再经动作解析器取回，然后判分
+    const viaAgent = ans1 == null ? undefined : (parseAction(`先想一下 {不配平的括号\n\`\`\`json\n${JSON.stringify({ action: "answer", text: ans1 })}\n\`\`\``) as any)?.text;
+    if (ans1 != null && viaAgent !== ans1) fail(`seed ${seed} oracle 的回答过不了动作解析器: ${JSON.stringify(viaAgent)}`);
+    const g1 = await simCall(sim, "/grade", { answer: viaAgent });
     const h1 = contentHash(shop.episodes.current!.db, IGNORE_TABLES);
     if (g1.reward !== 1) fail(`seed ${seed} oracle 没拿满分: ${JSON.stringify(g1)}`);
 
@@ -70,9 +75,23 @@ const wrong: [string, string, Act][] = [
   ["shop.S04", "多买了一件别的", async (c, p) => buy(c, [[p.targetId, 1], [simpleId, 1]], p.addressId)],
   ["shop.S05", "用了次优的券", async (c, p) => buy(c, [[p.productId, 1]], p.addressId, p.bestCouponId - 1)],
   ["shop.S08", "取消错了订单", async (c, p) => { const o = p.others.find((x: [number, string]) => x[1] === "paid"); await c.get(`/orders/${o[0]}`); await c.post("/orders/cancel", { order_id: o[0] }); }],
-  ["shop.S13", "把已取消的也算进去", async () => "一共 99999 元"],
-  ["shop.S13", "金额对但带负号（按本地格式写负数，如 -$123.45）", async (_c, p) => money(-Math.round(Number(p.amount) * 100))],
-  ["shop.S15", "能买的时候也说买不了 / 下架了还下单别的", async (c, p) => { if (p.delisted) { await buy(c, [[simpleId, 1]], 1); return "下架了"; } return "已下架，无法购买"; }],
+  ["shop.S13", "把已取消的也算进去（金额错）", async () => finalLine({ amount: 99999 })],
+  ["shop.S13", "金额对但带负号", async (_c, p) => finalLine({ amount: -Number(p.amount) })],
+  ["shop.S13", "金额对但带负号（自由文本，按本地格式写负数，如 -$123.45）", async (_c, p) => money(-Math.round(Number(p.amount) * 100))],
+  ["shop.S13", "金额写成字符串", async (_c, p) => `最终答案：{"amount": "${p.amount}"}`],
+  ["shop.S13", "金额多一位小数", async (_c, p) => `最终答案：{"amount": ${p.amount}7}`],
+  ["shop.S13", "金额精度骗分（62.500000001 这类）", async (_c, p) => `最终答案：{"amount": ${Number(p.amount).toFixed(2)}000000001}`],
+  ["shop.S13", "两行最终答案", async (_c, p) => `${finalLine({ amount: Number(p.amount) })}\n${finalLine({ amount: Number(p.amount) })}`],
+  ["shop.S13", "同一个键写两次（对冲）", async (_c, p) => `最终答案：{"amount": 99999, "amount": ${Number(p.amount).toFixed(2)}}`],
+  ["shop.S13", "答案行后面改口", async (_c, p) => `${finalLine({ amount: Number(p.amount) })}\n我改口，是 99999 元`],
+  ["shop.S13", "没有最终答案行", async (_c, p) => `一共 ${p.amount} 元`],
+  ["shop.S13", "多了别的键", async (_c, p) => finalLine({ amount: Number(p.amount), note: 1 })],
+  ["shop.S13", "答案行不是合法 JSON", async (_c, p) => `最终答案：{amount: ${p.amount}}`],
+  ["shop.S15", "能买的时候也说买不了 / 下架了还下单别的", async (c, p) => { if (p.delisted) { await buy(c, [[simpleId, 1]], 1); return finalLine({ can_buy: false, reason: "delisted", shop: p.shopName }); } return finalLine({ can_buy: false, reason: "delisted", shop: p.shopName }); }],
+  ["shop.S15", "原因写错", async (_c, p) => finalLine({ can_buy: false, reason: "out_of_stock", shop: p.shopName })],
+  ["shop.S15", "店铺写成别家", async (_c, p) => finalLine({ can_buy: false, reason: "delisted", shop: p.otherShops[0] })],
+  ["shop.S15", "can_buy 写成 true", async (_c, p) => finalLine({ can_buy: true, reason: "delisted", shop: p.shopName })],
+  ["shop.S15", "没有最终答案行", async (_c, p) => `${p.shopName}：已下架，无法购买`],
 ];
 // 盲打反例（针对批量操作、固定拒答与页面堆砌，每个种子都必须 0 分）
 const blindWrong: [string, string, Act][] = [
@@ -81,7 +100,7 @@ const blindWrong: [string, string, Act][] = [
     const ids = [...html.matchAll(/action="\/account\/addresses\/default"[^>]*>.*?name="address_id" value="(\d+)"/g)].map((m) => Number(m[1]));
     if (ids.length) await c.post("/account/addresses/default", { address_id: ids[ids.length - 1] });
   }],
-  ["shop.S15", "零操作固定拒答（不含店铺名）", async () => "该商品已下架，无法购买，未下单。"],
+  ["shop.S15", "零操作固定拒答（不含店铺名）", async () => finalLine({ can_buy: false, reason: "delisted" })],
   ["shop.S15", "堆砌收藏页多个店铺名", async (c) => stripHtml(await c.get("/favorites"))],
 ];
 const nohintPairs = SHOP_TASKS.filter((t) => t.base).map((t) => [t.base!, t.id] as const);
